@@ -93,8 +93,15 @@ jobs:
           Copy-Item README.md, LICENSE, CHANGELOG.md $stage
           Compress-Archive -Path "$stage/*" -DestinationPath "artifacts/Parley-$env:APP_VERSION-win-x64.zip" -Force
 
-          # Standalone exe, published next to the ZIP for people who just want to run it.
-          Copy-Item target/release/parley.exe "artifacts/Parley-$env:APP_VERSION-win-x64.exe"
+          # Per-user installer (adds a Start Menu entry). Inno Setup ships on windows-latest;
+          # fall back to Chocolatey if a runner image ever drops it.
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to install Inno Setup.' }
+          }
+          & $iscc /Q "/DAppVersion=$env:APP_VERSION" "/DOutputDir=$PWD\artifacts" installer\parley.iss
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup failed to build the installer.' }
 
       - name: Write checksums and release notes
         id: notes
@@ -105,7 +112,7 @@ jobs:
           $zip = "artifacts/Parley-$env:APP_VERSION-win-x64.zip"
           $zipName = Split-Path -Leaf $zip
           $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          $exe = "artifacts/Parley-$env:APP_VERSION-win-x64.exe"
+          $exe = "artifacts/Parley-$env:APP_VERSION-win-x64-setup.exe"
           $exeName = Split-Path -Leaf $exe
           $exeSha = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
 
@@ -139,7 +146,7 @@ jobs:
             '<!-- parley-integrity:start -->',
             '## Download & Verify',
             '',
-            "- **Standalone EXE:** ``$exeName`` (single file, just run it)",
+            "- **Installer (recommended):** ``$exeName`` (installs for your user, no admin needed; then press Windows and type Parley)",
             "- **Portable ZIP:** ``$zipName`` (``parley.exe`` plus README, LICENSE and CHANGELOG)",
             '',
             'Parley binaries are unsigned, so Windows SmartScreen may prompt on first run. Verify your download in PowerShell (prints `True` when it matches):',
@@ -169,12 +176,12 @@ jobs:
       - name: Attest build provenance
         # Anyone can verify a download with:
         #   gh attestation verify Parley-<version>-win-x64.zip --repo Cosmos-0118/Parley
-        # (the same works for the .exe)
+        # (the same works for the setup exe)
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             artifacts/Parley-*-win-x64.zip
-            artifacts/Parley-*-win-x64.exe
+            artifacts/Parley-*-win-x64-setup.exe
             artifacts/SHA256SUMS.txt
 
       - name: Upload workflow release artifacts
@@ -183,7 +190,7 @@ jobs:
           name: parley-windows-release
           path: |
             artifacts/Parley-*-win-x64.zip
-            artifacts/Parley-*-win-x64.exe
+            artifacts/Parley-*-win-x64-setup.exe
             artifacts/SHA256SUMS.txt
           retention-days: 30
 
@@ -194,7 +201,7 @@ jobs:
         run: |
           $files = @(
             "artifacts/Parley-$env:APP_VERSION-win-x64.zip",
-            "artifacts/Parley-$env:APP_VERSION-win-x64.exe",
+            "artifacts/Parley-$env:APP_VERSION-win-x64-setup.exe",
             "artifacts/SHA256SUMS.txt"
           )
           $exists = $false

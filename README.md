@@ -44,8 +44,8 @@ No Electron, no background services.
 
 ## Install
 
-1. Download `Parley-<version>-win-x64.exe` (single file) or `Parley-<version>-win-x64.zip` from the [latest release](https://github.com/Cosmos-0118/Parley/releases/latest).
-2. Run the exe, or extract the ZIP anywhere and run `parley.exe`.
+1. Download `Parley-<version>-win-x64-setup.exe` (installer) or `Parley-<version>-win-x64.zip` (portable) from the [latest release](https://github.com/Cosmos-0118/Parley/releases/latest).
+2. Run the installer (per-user, no admin needed), then press Windows and type **Parley** to open it. Or extract the ZIP anywhere and run `parley.exe`.
 3. Scan the QR code with your phone, as you would on web.whatsapp.com.
 
 **Requirements:** Windows 10 or later, x64, and the [WebView2 runtime](https://go.microsoft.com/fwlink/p/?LinkId=2124703) (already present on Windows 11 and current Windows 10).

@@ -17,5 +17,6 @@ First public release.
 - Configurable tracker blocking, hidden UI elements, and `backdrop-filter` stripping.
 - Optional working-set trim while hidden and optional V8 heap cap.
 - Windows toast notifications use Parley's own name and icon.
+- Per-user installer with a Start Menu entry and uninstaller, alongside the portable ZIP.
 
 **Full Changelog**: https://github.com/Cosmos-0118/Parley/commits/v0.1.0
