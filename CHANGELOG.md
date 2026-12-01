@@ -4,6 +4,18 @@ All notable changes to Parley are recorded here. The format follows [Keep a Chan
 
 ## Unreleased
 
+## v0.1.1
+
+### Fixes
+
+- The page tweaks never applied: the injected script threw at document start (no `<head>` yet) and aborted. Hidden controls (Channels and Communities by default), the privacy blur or veil, `backdrop-filter` stripping, and light/dark theme sync now take effect.
+
+### Packaging
+
+- The release workflow now builds the per-user installer (`Parley-<version>-win-x64-setup.exe`) and publishes it with a checksum and build attestation, next to the portable ZIP.
+
+**Full Changelog**: https://github.com/Cosmos-0118/Parley/compare/v0.1.0...v0.1.1
+
 ## v0.1.0
 
 First public release.
