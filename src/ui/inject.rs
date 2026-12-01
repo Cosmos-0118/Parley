@@ -47,7 +47,8 @@ pub fn focus_script(unfocused: bool) -> &'static str {
 
 /// Lightweight connectivity nudge dispatched after system sleep/Modern Standby
 /// resume so WhatsApp Web reconnects its Noise/WebSocket immediately.
-pub const RESUME_NUDGE: &str = r#"try { if (navigator.onLine) { window.dispatchEvent(new Event("online")); } } catch (e) {}"#;
+pub const RESUME_NUDGE: &str =
+    r#"try { if (navigator.onLine) { window.dispatchEvent(new Event("online")); } } catch (e) {}"#;
 
 /// Secondary call check used alongside native `ICoreWebView2_8::IsDocumentPlayingAudio`
 /// to catch ringing or muted active calls where audio output is temporarily silent.

@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# Every job states its own permissions; nothing is granted at the workflow level.
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  # Cancel superseded PR runs; every push to main keeps its own complete result.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Actions are pinned to full commit SHAs with the version tag in the comment.
+# Dependabot (.github/dependabot.yml) keeps both in sync.
+# Add a branch protection rule requiring the "CI result" job.
+jobs:
+  lint:
+    name: Format & Clippy (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+  test:
+    name: Tests & Release Build (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      # The same profile the release workflow ships, so LTO or linker problems show up before a tag.
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Upload binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: parley-windows-x64
+          path: target/release/parley.exe
+          retention-days: 3
+
+  # Single job to require in branch protection rules.
+  result:
+    name: CI result
+    needs: [lint, test]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Check job results
+        shell: pwsh
+        env:
+          RESULTS: ${{ toJson(needs) }}
+        run: |
+          $needs = $env:RESULTS | ConvertFrom-Json -AsHashtable
+          $bad = foreach ($job in $needs.Keys) {
+            if ($needs[$job].result -notin 'success', 'skipped') {
+              "${job}: $($needs[$job].result)"
+            }
+          }
+          $needs.Keys | Sort-Object | ForEach-Object {
+            Write-Host ("{0,-12} {1}" -f $_, $needs[$_].result)
+          }
+          if ($bad) {
+            $bad | ForEach-Object { Write-Host "::error::$_" }
+            exit 1
+          }

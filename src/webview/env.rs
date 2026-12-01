@@ -3,15 +3,20 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use crate::app::event::UserEvent;
+use crate::config::{Config, ParsedProxy};
+use crate::logging;
+use crate::paths;
+use crate::platform::windows::{self as win, WebViewJob};
 use tao::event_loop::EventLoopProxy;
 use tao::window::WindowId;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2Controller2, ICoreWebView2Controller3,
     ICoreWebView2Environment, ICoreWebView2Environment13, ICoreWebView2Environment5,
     ICoreWebView2Environment8, ICoreWebView2EnvironmentOptions, ICoreWebView2FrameInfo2,
-    ICoreWebView2Settings3, ICoreWebView2Settings4, ICoreWebView2Settings5,
-    ICoreWebView2Settings6, ICoreWebView2Settings8, ICoreWebView2_13, ICoreWebView2_20,
-    ICoreWebView2_8, COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS, COREWEBVIEW2_COLOR,
+    ICoreWebView2Settings3, ICoreWebView2Settings4, ICoreWebView2Settings5, ICoreWebView2Settings6,
+    ICoreWebView2Settings8, ICoreWebView2_13, ICoreWebView2_20, ICoreWebView2_8,
+    COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS, COREWEBVIEW2_COLOR,
     COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
     COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT, COREWEBVIEW2_PROCESS_KIND_RENDERER,
     COREWEBVIEW2_SCROLLBAR_STYLE_FLUENT_OVERLAY,
@@ -24,11 +29,6 @@ use webview2_com::{
 };
 use windows::core::{Interface, HSTRING, PCWSTR};
 use wry::WebViewExtWindows;
-use crate::app::event::UserEvent;
-use crate::config::{Config, ParsedProxy};
-use crate::logging;
-use crate::paths;
-use crate::platform::windows::{self as win, WebViewJob};
 pub struct EnvPool {
     shared: HashMap<String, ICoreWebView2Environment>,
     job: Option<WebViewJob>,
@@ -91,8 +91,7 @@ impl EnvPool {
                 existing.clone()
             } else {
                 let args = super::session::browser_args(proxy, config.max_js_heap_mb);
-                let created =
-                    create_environment(&udf_dir, &args, &env_key, self.job, event_proxy)?;
+                let created = create_environment(&udf_dir, &args, &env_key, self.job, event_proxy)?;
                 self.shared.insert(env_key.clone(), created.clone());
                 created
             };
@@ -285,7 +284,9 @@ pub fn configure_webview(
                         .and_then(|s| s.cast::<ICoreWebView2_8>().ok())
                         .and_then(|wv| {
                             let mut val = windows::core::BOOL(0);
-                            wv.IsDocumentPlayingAudio(&mut val).ok().map(|_| val.as_bool())
+                            wv.IsDocumentPlayingAudio(&mut val)
+                                .ok()
+                                .map(|_| val.as_bool())
                         })
                         .unwrap_or(false);
                     let _ = audio_proxy.send_event(UserEvent::AudioChanged {
@@ -396,8 +397,8 @@ pub fn trim_session_renderer(webview: &wry::WebView, account_id: String) {
         let Ok(env13) = webview.environment().cast::<ICoreWebView2Environment13>() else {
             return;
         };
-        let handler = GetProcessExtendedInfosCompletedHandler::create(Box::new(
-            move |err, collection| {
+        let handler =
+            GetProcessExtendedInfosCompletedHandler::create(Box::new(move |err, collection| {
                 if err.is_err() {
                     return Ok(());
                 }
@@ -455,8 +456,7 @@ pub fn trim_session_renderer(webview: &wry::WebView, account_id: String) {
                     ));
                 }
                 Ok(())
-            },
-        ));
+            }));
         let _ = env13.GetProcessExtendedInfos(&handler);
     }
 }

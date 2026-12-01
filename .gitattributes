@@ -1,0 +1,14 @@
+# Auto-detect text files and normalize line endings on commit.
+* text=auto
+
+*.sh text eol=lf
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary files
+*.png binary
+*.ico binary
+*.rgba binary
+*.exe binary
+*.zip binary

@@ -6,6 +6,12 @@ rust-version = "1.92"
 description = "Lightweight Windows shell for WhatsApp Web"
 publish = false
 license = "MIT"
+readme = "README.md"
+repository = "https://github.com/Cosmos-0118/Parley"
+homepage = "https://github.com/Cosmos-0118/Parley"
+authors = ["Cosmos-0118"]
+keywords = ["whatsapp", "webview2", "windows", "tray"]
+categories = ["gui"]
 
 [dependencies]
 global-hotkey = "0.10"

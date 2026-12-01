@@ -1,2 +1,11 @@
 /target
 *.log
+*.log.old
+
+# Local tooling and scratch files
+.cursor/
+.claude/
+.vscode/
+.idea/
+/artifacts/
+*.pdb

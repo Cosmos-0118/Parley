@@ -19,7 +19,11 @@ pub fn init() {
         }
     }
     if let Ok(mut guard) = LOG_FILE.lock() {
-        *guard = OpenOptions::new().create(true).append(true).open(&path).ok();
+        *guard = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .ok();
     }
     log("parley starting");
 }
@@ -41,7 +45,11 @@ pub fn log(message: &str) {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        *guard = OpenOptions::new().create(true).append(true).open(&path).ok();
+        *guard = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .ok();
     }
     if let Some(file) = guard.as_mut() {
         let _ = file.write_all(line.as_bytes());

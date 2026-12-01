@@ -277,12 +277,9 @@ fn build_webview(
         builder = builder.with_profile_name(name);
     }
 
-    builder.build_as_child(window).map_err(|err| {
-        format!(
-            "{err}\n\nWebView2 runtime: {}",
-            crate::WEBVIEW2_BOOTSTRAP
-        )
-    })
+    builder
+        .build_as_child(window)
+        .map_err(|err| format!("{err}\n\nWebView2 runtime: {}", crate::WEBVIEW2_BOOTSTRAP))
 }
 
 fn decide_permission(kind: PermissionKind) -> PermissionResponse {
@@ -309,7 +306,9 @@ pub fn browser_args(proxy: &Option<ParsedProxy>, max_js_heap_mb: u32) -> String 
         "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache,Translate,AutofillServerCommunication,OptimizationHints,MediaRouter,DialMediaRouteProvider,GlobalMediaControls,PrivacySandboxAdsAPIs,BrowsingTopics,AttributionReportingCrossAppWeb,InterestFeedContentSuggestions,HeavyAdIntervention,msEdgeCollections,msEdgeMiniMenu --autoplay-policy=no-user-gesture-required --process-per-site --disable-breakpad --disable-component-update --disable-domain-reliability --disable-metrics --disable-metrics-reporting --disable-sync --no-pings --disable-background-networking --disk-cache-size=134217728",
     );
     if max_js_heap_mb >= 512 {
-        args.push_str(&format!(" --js-flags=--max-old-space-size={max_js_heap_mb}"));
+        args.push_str(&format!(
+            " --js-flags=--max-old-space-size={max_js_heap_mb}"
+        ));
     }
     if let Some(proxy) = proxy {
         args.push_str(" --proxy-server=");
@@ -695,7 +694,9 @@ pub fn wake(session: &mut Session, app_state: &AppState) {
             let (x, y, w, h) =
                 windows::clamp_window_rect(saved.x, saved.y, saved.width, saved.height);
             session.window.set_inner_size(PhysicalSize::new(w, h));
-            session.window.set_outer_position(PhysicalPosition::new(x, y));
+            session
+                .window
+                .set_outer_position(PhysicalPosition::new(x, y));
             if saved.maximized {
                 session.window.set_maximized(true);
             }

@@ -153,8 +153,7 @@ pub fn install(
         }
         SetPropW(hwnd, PROP.as_ptr(), state as _);
         if watch_power {
-            let notify =
-                RegisterSuspendResumeNotification(hwnd as _, DEVICE_NOTIFY_WINDOW_HANDLE);
+            let notify = RegisterSuspendResumeNotification(hwnd as _, DEVICE_NOTIFY_WINDOW_HANDLE);
             (*state).power_notify.set(notify);
         }
         apply_frame(hwnd, initial_dark);
@@ -199,8 +198,18 @@ pub fn set_theme(window: &Window, dark: bool) {
 /// `GetWindowSubclass` is not exported by the comctl32 that loads without a
 /// manifest, so the state pointer is also kept in a window property.
 const PROP: [u16; 12] = [
-    b'p' as u16, b'a' as u16, b'r' as u16, b'l' as u16, b'e' as u16, b'y' as u16, b'.' as u16,
-    b'b' as u16, b'a' as u16, b'r' as u16, b'0' as u16, 0,
+    b'p' as u16,
+    b'a' as u16,
+    b'r' as u16,
+    b'l' as u16,
+    b'e' as u16,
+    b'y' as u16,
+    b'.' as u16,
+    b'b' as u16,
+    b'a' as u16,
+    b'r' as u16,
+    b'0' as u16,
+    0,
 ];
 
 unsafe fn state_of<'a>(hwnd: HWND) -> Option<&'a State> {
@@ -682,7 +691,9 @@ unsafe fn draw_bar(
             );
         }
 
-        BitBlt(hdc, clip.left, clip.top, w, h, mem, clip.left, clip.top, SRCCOPY);
+        BitBlt(
+            hdc, clip.left, clip.top, w, h, mem, clip.left, clip.top, SRCCOPY,
+        );
         SelectObject(mem, previous);
         DeleteObject(bitmap);
         DeleteDC(mem);

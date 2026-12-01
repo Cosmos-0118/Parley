@@ -1,0 +1,215 @@
+name: Release
+
+on:
+  push:
+    tags:
+      # Match semantic version tags such as v0.2.0 or v0.3.0-rc.1.
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build and attach to its release (for example v0.2.0)
+        required: true
+        type: string
+
+# Every job states its own permissions; nothing is granted at the workflow level.
+permissions: {}
+
+concurrency:
+  # Never cancel a release half way through publishing.
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Actions are pinned to full commit SHAs with the version tag in the comment.
+# Dependabot (.github/dependabot.yml) keeps both in sync.
+#
+# To release: bump `version` in Cargo.toml (and Cargo.lock), update CHANGELOG.md, optionally add
+# .github/release-notes/vX.Y.Z.md, merge to main, then push the tag vX.Y.Z.
+jobs:
+  release:
+    name: Build & Publish (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write # creates/updates the GitHub Release and attaches assets
+      id-token: write # signs the build provenance attestation
+      attestations: write # stores the attestation on the repository
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+
+      - name: Read version from tag
+        shell: pwsh
+        run: |
+          if ($env:TAG -notmatch '^v(?<core>\d+\.\d+\.\d+)(?<pre>-[0-9A-Za-z.-]+)?$') {
+            throw "Tag '$env:TAG' must match vX.Y.Z or vX.Y.Z-prerelease."
+          }
+          $appVersion = $Matches.core + $Matches.pre
+          $isPrerelease = [bool]$Matches.pre
+
+          # The tag must match Cargo.toml so the exe's embedded version is the one users see.
+          $cargo = Get-Content Cargo.toml -Raw
+          if ($cargo -notmatch '(?m)^version\s*=\s*"(?<v>[^"]+)"') { throw 'No version found in Cargo.toml.' }
+          if ($Matches.v -ne $appVersion) {
+            throw "Tag $env:TAG does not match Cargo.toml version $($Matches.v)."
+          }
+
+          "APP_VERSION=$appVersion" | Add-Content -Path $env:GITHUB_ENV
+          "IS_PRERELEASE=$($isPrerelease.ToString().ToLowerInvariant())" | Add-Content -Path $env:GITHUB_ENV
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Tag runs can only restore caches written on the default branch; never save from a tag.
+          save-if: false
+
+      - name: Check formatting and lints
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package portable ZIP
+        shell: pwsh
+        run: |
+          $stage = "artifacts/stage/Parley-$env:APP_VERSION-win-x64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target/release/parley.exe $stage
+          Copy-Item README.md, LICENSE, CHANGELOG.md $stage
+          Compress-Archive -Path "$stage/*" -DestinationPath "artifacts/Parley-$env:APP_VERSION-win-x64.zip" -Force
+
+      - name: Write checksums and release notes
+        id: notes
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $zip = "artifacts/Parley-$env:APP_VERSION-win-x64.zip"
+          $zipName = Split-Path -Leaf $zip
+          $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+
+          # sha256sum format, LF endings, no BOM so `sha256sum -c` accepts it everywhere.
+          [System.IO.File]::WriteAllText(
+            "artifacts/SHA256SUMS.txt",
+            "$sha  $zipName`n",
+            [System.Text.UTF8Encoding]::new($false))
+          Get-Content artifacts/SHA256SUMS.txt
+
+          # Preserve hand-written notes from .github/release-notes/<tag>.md or an existing
+          # draft/published release body, appending the verify block between markers.
+          $custom = ''
+          $notesFile = ".github/release-notes/$env:TAG.md"
+          if (Test-Path $notesFile) {
+            $custom = (Get-Content $notesFile -Raw).Trim()
+          } else {
+            try {
+              $existing = (gh release view $env:TAG --json body --jq .body 2>$null) -join "`n"
+              if ($LASTEXITCODE -eq 0 -and $existing) {
+                $existing = $existing -replace '(?s)<!-- parley-integrity:start -->.*?<!-- parley-integrity:end -->', ''
+                $custom = $existing.Trim()
+              }
+            } catch { }
+            # The probe above exits non-zero when the release does not exist yet; do not let that
+            # leftover code become this step's exit code.
+            $global:LASTEXITCODE = 0
+          }
+
+          $integrity = @(
+            '<!-- parley-integrity:start -->',
+            '## Download & Verify',
+            '',
+            "- **Portable ZIP:** ``$zipName`` (extract anywhere and run ``parley.exe``)",
+            '',
+            'Parley binaries are unsigned, so Windows SmartScreen may prompt on first run. Verify your download in PowerShell (prints `True` when it matches):',
+            '',
+            '```powershell',
+            "(Get-FileHash .\$zipName -Algorithm SHA256).Hash -eq '$sha'",
+            '```',
+            '',
+            'Or verify the GitHub build provenance attestation:',
+            '',
+            '```powershell',
+            "gh attestation verify $zipName --repo ${{ github.repository }}",
+            '```',
+            '<!-- parley-integrity:end -->'
+          ) -join "`n"
+
+          if ($custom) {
+            $body = $custom + "`n`n---`n`n" + $integrity
+            "has_custom=true" | Add-Content -Path $env:GITHUB_OUTPUT
+          } else {
+            $body = $integrity
+            "has_custom=false" | Add-Content -Path $env:GITHUB_OUTPUT
+          }
+          Set-Content -Path "$env:RUNNER_TEMP/release-notes.md" -Value $body -Encoding utf8
+
+      - name: Attest build provenance
+        # Anyone can verify a download with:
+        #   gh attestation verify Parley-<version>-win-x64.zip --repo Cosmos-0118/Parley
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            artifacts/Parley-*-win-x64.zip
+            artifacts/SHA256SUMS.txt
+
+      - name: Upload workflow release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: parley-windows-release
+          path: |
+            artifacts/Parley-*-win-x64.zip
+            artifacts/SHA256SUMS.txt
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $files = @(
+            "artifacts/Parley-$env:APP_VERSION-win-x64.zip",
+            "artifacts/SHA256SUMS.txt"
+          )
+          $exists = $false
+          try {
+            gh release view $env:TAG *> $null
+            $exists = $LASTEXITCODE -eq 0
+          } catch {
+            $exists = $false
+          }
+
+          if ($exists) {
+            gh release upload $env:TAG @files --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Failed to upload release assets." }
+            gh release edit $env:TAG --notes-file "$env:RUNNER_TEMP/release-notes.md"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to update release notes." }
+          } else {
+            $args = @('release', 'create', $env:TAG) + $files + @(
+              '--title', "Parley $env:TAG",
+              '--notes-file', "$env:RUNNER_TEMP/release-notes.md",
+              '--verify-tag'
+            )
+            if ('${{ steps.notes.outputs.has_custom }}' -ne 'true') {
+              $args += '--generate-notes'
+            }
+            if ($env:IS_PRERELEASE -eq 'true') {
+              $args += '--prerelease'
+            }
+            & gh @args
+            if ($LASTEXITCODE -ne 0) { throw "Failed to create GitHub release." }
+          }

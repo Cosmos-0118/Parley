@@ -1,0 +1,42 @@
+# Weekly dependency updates. Workflows pin every action to a full commit SHA
+# with the version tag in a trailing comment; Dependabot moves both together.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      windows:
+        patterns:
+          - "windows*"
+          - "webview2-com*"
+      ui-shell:
+        patterns:
+          - "tao*"
+          - "wry*"
+          - "tray-icon*"
+          - "global-hotkey*"
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "ci(deps)"
+    groups:
+      # init and analyze must stay on the same CodeQL action version.
+      codeql-action:
+        patterns:
+          - "github/codeql-action*"
+      github-actions:
+        patterns:
+          - "*"
+        exclude-patterns:
+          - "github/codeql-action*"
