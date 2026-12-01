@@ -16,5 +16,6 @@ First public release.
 - Privacy blur or veil for the chat list while the window is unfocused.
 - Configurable tracker blocking, hidden UI elements, and `backdrop-filter` stripping.
 - Optional working-set trim while hidden and optional V8 heap cap.
+- Windows toast notifications use Parley's own name and icon.
 
 **Full Changelog**: https://github.com/Cosmos-0118/Parley/commits/v0.1.0
