@@ -8,16 +8,23 @@ pub fn initialization_script(config: &crate::config::Config) -> String {
         r#"(function () {{
   if (window !== window.top) return;
   var css = {css};
+  // This runs at document creation, when neither <head> nor <html> exists yet.
   function apply() {{
+    var parent = document.head || document.documentElement;
+    if (!parent) return false;
     var node = document.getElementById("parley-style");
     if (!node) {{
       node = document.createElement("style");
       node.id = "parley-style";
-      (document.head || document.documentElement).appendChild(node);
+      parent.appendChild(node);
     }}
     if (node.textContent !== css) node.textContent = css;
+    return true;
   }}
-  apply();
+  if (!apply() && typeof MutationObserver === "function") {{
+    var wait = new MutationObserver(function () {{ if (apply()) wait.disconnect(); }});
+    wait.observe(document, {{ childList: true }});
+  }}
   document.addEventListener("DOMContentLoaded", apply);
   var last = "";
   var observing = false;
@@ -150,6 +157,9 @@ mod tests {
         assert!(script.contains("parley-privacy"));
         assert!(script.contains("parley-style"));
         assert!(script.contains("window !== window.top"));
+        // Must not throw when <head>/<html> do not exist yet at document creation.
+        assert!(script.contains("if (!parent) return false;"));
+        assert!(script.contains("wait.observe(document, { childList: true })"));
         assert!(script.contains(r#"attributeFilter: ["class"]"#));
         assert!(!script.contains("subtree"));
         assert!(!script.contains("parley-asleep"));
