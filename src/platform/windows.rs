@@ -20,6 +20,9 @@ use windows_sys::Win32::System::JobObjects::{
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::ProcessStatus::EmptyWorkingSet;
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ,
+};
 use windows_sys::Win32::System::Threading::{
     AttachThreadInput, CreateEventW, CreateMutexW, GetCurrentThreadId, OpenEventW, OpenProcess,
     SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE, PROCESS_QUERY_INFORMATION,
@@ -180,9 +183,60 @@ fn signal_running_instance() {
     }
 }
 
+const APP_ID: &str = "Parley.WhatsAppWeb";
+const APP_LOGO: &[u8] = include_bytes!("../../assets/logo.png");
+
 pub fn set_app_id() {
-    let name = wide("Parley.WhatsAppWeb");
+    let name = wide(APP_ID);
     unsafe { SetCurrentProcessExplicitAppUserModelID(name.as_ptr()) };
+    register_toast_identity();
+}
+
+/// Windows draws the toast header logo/name from the AUMID registration; without
+/// it, notifications show only the web origin and no app icon.
+fn register_toast_identity() {
+    let dir = crate::paths::root();
+    let logo = dir.join("toast-logo.png");
+    let stale = std::fs::metadata(&logo).map_or(true, |m| m.len() != APP_LOGO.len() as u64);
+    if stale && (std::fs::create_dir_all(&dir).is_err() || std::fs::write(&logo, APP_LOGO).is_err()) {
+        return;
+    }
+    let key = wide(&format!("Software\\Classes\\AppUserModelId\\{APP_ID}"));
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+            KEY_SET_VALUE,
+            std::ptr::null(),
+            &mut hkey,
+            std::ptr::null_mut(),
+        )
+    };
+    if status != 0 {
+        return;
+    }
+    let set = |name: &str, value: &str| {
+        let name = wide(name);
+        let value = wide(value);
+        unsafe {
+            RegSetValueExW(
+                hkey,
+                name.as_ptr(),
+                0,
+                REG_SZ,
+                value.as_ptr() as *const u8,
+                (value.len() * 2) as u32,
+            )
+        };
+    };
+    set("DisplayName", "Parley");
+    set("IconUri", &logo.to_string_lossy());
+    set("IconBackgroundColor", "00000000");
+    unsafe { RegCloseKey(hkey) };
 }
 
 pub fn error_box(message: &str) {
