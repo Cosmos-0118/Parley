@@ -17,7 +17,7 @@ categories = ["gui"]
 global-hotkey = "0.10"
 serde = { version = "1", features = ["derive"] }
 tao = "0.38"
-toml = "0.8"
+toml = "1.2"
 tray-icon = "0.27"
 webview2-com = "0.39"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com"] }
