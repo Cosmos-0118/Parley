@@ -198,7 +198,8 @@ fn register_toast_identity() {
     let dir = crate::paths::root();
     let logo = dir.join("toast-logo.png");
     let stale = std::fs::metadata(&logo).map_or(true, |m| m.len() != APP_LOGO.len() as u64);
-    if stale && (std::fs::create_dir_all(&dir).is_err() || std::fs::write(&logo, APP_LOGO).is_err()) {
+    if stale && (std::fs::create_dir_all(&dir).is_err() || std::fs::write(&logo, APP_LOGO).is_err())
+    {
         return;
     }
     let key = wide(&format!("Software\\Classes\\AppUserModelId\\{APP_ID}"));
