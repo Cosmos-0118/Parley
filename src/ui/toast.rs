@@ -56,6 +56,8 @@ const POPUP_MIN_HEIGHT_LOGICAL: i32 = 96;
 const POPUP_MAX_HEIGHT_LOGICAL: i32 = 420;
 const WORKAREA_MARGIN_LOGICAL: i32 = 16;
 const AUTO_DISMISS_MS: u32 = 7_500;
+/// Incoming calls ring for ~30s, so keep the Accept/Decline popup up that long.
+const CALL_AUTO_DISMISS_MS: u32 = 30_000;
 const SENT_CLOSE_MS: u32 = 1_050;
 const DEACTIVATE_CLOSE_MS: u32 = 350;
 const MAX_VISIBLE_ITEMS: usize = 3;
@@ -91,6 +93,21 @@ pub struct ToastItem {
     pub icon: String,
     pub count: u32,
     pub status: ReplyStatus,
+    /// Incoming (ringing) call: shows Accept/Decline instead of quick reply.
+    pub is_call: bool,
+}
+
+/// Detects WhatsApp's ringing-call notification (e.g. "Incoming voice call").
+/// Missed/ended-call notifications are excluded so they get no call buttons.
+fn is_call_notification(tag: &str, body: &str) -> bool {
+    let body = body.to_lowercase();
+    if body.contains("missed") || body.contains("ended") {
+        return false;
+    }
+    (body.contains("incoming") && body.contains("call"))
+        || body.contains("is calling")
+        || body.contains("ringing")
+        || tag.to_lowercase().starts_with("call")
 }
 
 impl ToastItem {
@@ -124,6 +141,27 @@ impl ToastStore {
         self.items.iter().find(|item| item.uid == uid)
     }
 
+    pub fn active_is_call(&self) -> bool {
+        self.items.first().is_some_and(|item| item.is_call)
+    }
+
+    pub fn auto_dismiss_ms(&self) -> u32 {
+        if self.active_is_call() {
+            CALL_AUTO_DISMISS_MS
+        } else {
+            AUTO_DISMISS_MS
+        }
+    }
+
+    /// Drops a ringing-call item once the page closes its notification (call ended).
+    pub fn dismiss_call(&mut self, window_id: WindowId, notif_id: u64) -> bool {
+        let before = self.items.len();
+        self.items.retain(|item| {
+            !(item.is_call && item.window_id == window_id && item.notif_id == notif_id)
+        });
+        self.items.len() != before
+    }
+
     pub fn active_is_sending(&self) -> bool {
         self.items
             .first()
@@ -144,6 +182,7 @@ impl ToastStore {
         icon: String,
         preserve_active: bool,
     ) -> u64 {
+        let is_call = is_call_notification(&tag, &body);
         let key = if !tag.is_empty() {
             tag.as_str()
         } else {
@@ -160,6 +199,7 @@ impl ToastStore {
                 existing.title = title;
             }
             existing.body = body;
+            existing.is_call = is_call;
             if !icon.is_empty() {
                 existing.icon = icon;
             }
@@ -168,7 +208,7 @@ impl ToastStore {
                 existing.status = ReplyStatus::Idle;
             }
             let uid = existing.uid;
-            let insert_at = if preserve_active && pos != 0 && !self.items.is_empty() {
+            let insert_at = if preserve_active && !is_call && pos != 0 && !self.items.is_empty() {
                 1
             } else {
                 0
@@ -192,9 +232,10 @@ impl ToastStore {
             icon,
             count: 1,
             status: ReplyStatus::Idle,
+            is_call,
         };
 
-        let insert_at = if preserve_active && !self.items.is_empty() {
+        let insert_at = if preserve_active && !is_call && !self.items.is_empty() {
             1
         } else {
             0
@@ -425,7 +466,11 @@ impl ToastManager {
     }
 
     pub fn on_deactivated(&mut self) {
-        if self.store.is_empty() || self.typing || self.store.active_is_sending() {
+        if self.store.is_empty()
+            || self.typing
+            || self.store.active_is_sending()
+            || self.store.active_is_call()
+        {
             return;
         }
         // User clicked outside the popup after engaging with it: dismiss promptly.
@@ -489,6 +534,17 @@ impl ToastManager {
     pub fn dismiss_all(&mut self) {
         self.store.dismiss_all();
         self.hide();
+    }
+
+    pub fn call_closed(&mut self, window_id: WindowId, notif_id: u64) {
+        if self.store.dismiss_call(window_id, notif_id) {
+            if self.store.is_empty() {
+                self.hide();
+            } else {
+                self.push_state_to_ui();
+                self.arm_auto_dismiss();
+            }
+        }
     }
 
     pub fn on_timer(&mut self, timer_id: usize) {
@@ -595,7 +651,7 @@ impl ToastManager {
             self.cancel_timer(TIMER_AUTO_DISMISS);
             return;
         }
-        self.set_timer(TIMER_AUTO_DISMISS, AUTO_DISMISS_MS);
+        self.set_timer(TIMER_AUTO_DISMISS, self.store.auto_dismiss_ms());
     }
 
     fn set_timer(&self, timer_id: usize, ms: u32) {
@@ -624,7 +680,7 @@ impl ToastManager {
         let payload = serialize_state(
             self.store.items(),
             self.dark,
-            AUTO_DISMISS_MS,
+            self.store.auto_dismiss_ms(),
             !self.hovering && !self.typing && !self.store.active_is_sending(),
         );
         let script =
@@ -668,6 +724,8 @@ fn serialize_state(items: &[ToastItem], dark: bool, timeout_ms: u32, countdown: 
         }));
         out.push_str(",\"count\":");
         out.push_str(&item.count.to_string());
+        out.push_str(",\"call\":");
+        out.push_str(if item.is_call { "true" } else { "false" });
         out.push_str(",\"status\":");
         out.push_str(&js_string(status));
         out.push_str(",\"error\":");
@@ -690,6 +748,18 @@ pub fn parse_toast_ipc(body: &str) -> Option<UserEvent> {
     }
     if let Some(rest) = body.strip_prefix("toast:open|") {
         return rest.parse::<u64>().ok().map(UserEvent::ToastOpen);
+    }
+    if let Some(rest) = body.strip_prefix("toast:call|") {
+        let (uid, action) = rest.split_once('|')?;
+        let accept = match action {
+            "accept" => true,
+            "decline" => false,
+            _ => return None,
+        };
+        return Some(UserEvent::ToastCall {
+            uid: uid.parse::<u64>().ok()?,
+            accept,
+        });
     }
     if let Some(rest) = body.strip_prefix("toast:focus|") {
         return rest.parse::<u64>().ok().map(UserEvent::ToastFocusItem);
@@ -1392,6 +1462,32 @@ const TOAST_HTML: &str = r##"<!DOCTYPE html>
   @keyframes spin {
     to { transform: rotate(360deg); }
   }
+  .call-actions {
+    display: flex;
+    gap: 8px;
+    margin-top: 8px;
+    padding: 0 3px;
+  }
+  .call-btn {
+    flex: 1;
+    height: 32px;
+    border: none;
+    border-radius: 10px;
+    color: #ffffff;
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    cursor: pointer;
+    transition: filter 130ms ease, transform 90ms ease;
+  }
+  .call-btn:hover { filter: brightness(1.1); }
+  .call-btn:active { transform: scale(0.97); }
+  .call-btn.accept { background: var(--accent); }
+  .call-btn.decline { background: #d93a3a; }
   .status-banner {
     display: flex;
     align-items: center;
@@ -1750,11 +1846,27 @@ const TOAST_HTML: &str = r##"<!DOCTYPE html>
     msgRow.appendChild(content);
     primaryEl.appendChild(msgRow);
 
-    // Quick reply area
+    // Quick reply area (or Accept/Decline for a ringing call)
     var replyWrap = document.createElement("div");
     replyWrap.className = "reply-wrap";
 
-    if (primary.status === "sent") {
+    if (primary.call) {
+      cue.style.display = "none";
+      var acts = document.createElement("div");
+      acts.className = "call-actions";
+      [["decline", "Decline"], ["accept", "Accept"]].forEach(function (a) {
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "call-btn " + a[0];
+        btn.textContent = a[1];
+        btn.addEventListener("click", function (ev) {
+          ev.stopPropagation();
+          post("toast:call|" + primary.uid + "|" + a[0]);
+        });
+        acts.appendChild(btn);
+      });
+      replyWrap.appendChild(acts);
+    } else if (primary.status === "sent") {
       delete drafts[primary.uid];
       var sent = document.createElement("div");
       sent.className = "status-banner status-sent";
@@ -2071,6 +2183,29 @@ mod tests {
         assert_eq!(store.items()[0].status, ReplyStatus::Sent);
         assert!(store.remove_sent_items());
         assert_eq!(store.items().len(), 2);
+    }
+
+    #[test]
+    fn detects_ringing_calls_only() {
+        assert!(is_call_notification("", "Incoming voice call"));
+        assert!(is_call_notification("", "Incoming video call"));
+        assert!(!is_call_notification("", "Missed voice call"));
+        assert!(!is_call_notification("", "Hey, call me when free"));
+        assert!(matches!(
+            parse_toast_ipc("toast:call|4|accept"),
+            Some(UserEvent::ToastCall {
+                uid: 4,
+                accept: true
+            })
+        ));
+        assert!(matches!(
+            parse_toast_ipc("toast:call|4|decline"),
+            Some(UserEvent::ToastCall {
+                uid: 4,
+                accept: false
+            })
+        ));
+        assert!(parse_toast_ipc("toast:call|4|bogus").is_none());
     }
 
     #[test]

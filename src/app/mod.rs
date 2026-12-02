@@ -322,6 +322,24 @@ fn start(lock: windows::InstanceLock) -> Result<(), String> {
                         }
                     }
                 }
+                UserEvent::ToastCall { uid, accept } => {
+                    if let Some(item) = toast.peek_for_open(uid) {
+                        if let Some(session) = find_window(&mut sessions, item.window_id) {
+                            if accept {
+                                last_active = session.account_id.clone();
+                            }
+                            session::answer_call(
+                                session,
+                                &app_state,
+                                item.notif_id,
+                                &item.title,
+                                accept,
+                            );
+                        }
+                        toast.dismiss(uid);
+                    }
+                }
+                UserEvent::NotificationClosed { id, notif_id } => toast.call_closed(id, notif_id),
                 UserEvent::ToastFocusItem(uid) => toast.on_focus_item(uid),
                 UserEvent::ToastDismiss(uid) => toast.dismiss(uid),
                 UserEvent::ToastDismissAll => toast.dismiss_all(),

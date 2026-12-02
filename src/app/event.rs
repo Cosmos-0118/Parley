@@ -43,6 +43,10 @@ pub(crate) enum UserEvent {
         body: String,
         icon: String,
     },
+    NotificationClosed {
+        id: WindowId,
+        notif_id: u64,
+    },
     ReplyResult {
         id: WindowId,
         notif_id: u64,
@@ -55,6 +59,10 @@ pub(crate) enum UserEvent {
     ToastReply {
         uid: u64,
         text: String,
+    },
+    ToastCall {
+        uid: u64,
+        accept: bool,
     },
     ToastFocusItem(u64),
     ToastDismiss(u64),

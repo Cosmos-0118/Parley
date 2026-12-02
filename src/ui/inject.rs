@@ -356,6 +356,7 @@ pub fn initialization_script(config: &crate::config::Config) -> String {
     return true;
   }};
   ParleyNotification.prototype.close = function () {{
+    try {{ if (window.ipc) window.ipc.postMessage("notif_close:" + this._id); }} catch (e) {{}}
     if (typeof this.onclose === "function") {{
       try {{ this.onclose.call(this, new Event("close")); }} catch (e) {{}}
     }}
@@ -392,6 +393,39 @@ pub fn initialization_script(config: &crate::config::Config) -> String {
         clickChatInSidebar(title);
       }}
     }}, 160);
+  }};
+
+  // Clicks Accept/Decline on WhatsApp's in-page incoming-call prompt. Polls
+  // briefly because a just-woken renderer may not have mounted the prompt yet;
+  // falls back to opening the chat so the user can answer manually.
+  window.__parleyCallAction = function (id, title, accept) {{
+    var labelRe = accept ? /^(accept|answer)\b/i : /^(decline|reject)\b/i;
+    var iconRe = accept ? /accept|answer/i : /decline|reject/i;
+    function findButton() {{
+      var nodes = document.querySelectorAll("button,[role='button']");
+      for (var i = 0; i < nodes.length; i++) {{
+        var el = nodes[i];
+        var label = (el.getAttribute("aria-label") || el.textContent || "").trim();
+        if (label && label.length <= 40 && labelRe.test(label)) return el;
+        var ic = el.querySelector("[data-icon]");
+        if (ic && iconRe.test(ic.getAttribute("data-icon") || "")) return el;
+      }}
+      return null;
+    }}
+    function press(el) {{
+      try {{
+        el.dispatchEvent(new MouseEvent("mousedown", {{ bubbles: true, cancelable: true, view: window }}));
+        el.dispatchEvent(new MouseEvent("mouseup", {{ bubbles: true, cancelable: true, view: window }}));
+        el.click();
+      }} catch (e) {{}}
+    }}
+    var deadline = Date.now() + 2500;
+    (function attempt() {{
+      var btn = findButton();
+      if (btn) {{ press(btn); return; }}
+      if (Date.now() < deadline) {{ setTimeout(attempt, 150); return; }}
+      if (accept && window.__parleyOpenNotif) window.__parleyOpenNotif(id, title);
+    }})();
   }};
 
   window.__parleyQuickReply = function (id, title, text) {{
@@ -545,6 +579,13 @@ pub fn initialization_script(config: &crate::config::Config) -> String {
 pub fn open_notification_script(notif_id: u64, title: &str) -> String {
     format!(
         "try {{ window.__parleyOpenNotif && window.__parleyOpenNotif({notif_id}, {}); }} catch (e) {{}}",
+        js_string(title)
+    )
+}
+
+pub fn call_action_script(notif_id: u64, title: &str, accept: bool) -> String {
+    format!(
+        "try {{ window.__parleyCallAction && window.__parleyCallAction({notif_id}, {}, {accept}); }} catch (e) {{}}",
         js_string(title)
     )
 }

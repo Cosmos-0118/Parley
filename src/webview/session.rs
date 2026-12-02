@@ -309,6 +309,13 @@ fn parse_page_ipc(window_id: WindowId, body: &str) -> Option<UserEvent> {
             icon,
         });
     }
+    if let Some(rest) = body.strip_prefix("notif_close:") {
+        let notif_id = rest.parse::<u64>().ok()?;
+        return Some(UserEvent::NotificationClosed {
+            id: window_id,
+            notif_id,
+        });
+    }
     if let Some(rest) = body.strip_prefix("reply_result:") {
         let mut parts = rest.splitn(3, '|');
         let notif_id = parts.next()?.parse::<u64>().ok()?;
@@ -667,22 +674,48 @@ pub fn open_notification(session: &mut Session, app_state: &AppState, notif_id: 
 
 pub fn begin_quick_reply(session: &mut Session, notif_id: u64, title: &str, text: &str) {
     session.pending_reply_notif_id = Some(notif_id);
-    if session.asleep {
-        // Wake the WebView2 renderer headlessly (keeping the Win32 HWND hidden)
-        // so React mounts the target chat and flushes the outgoing message.
-        session.generation = session.generation.wrapping_add(1);
-        session.reply_generation = Some(session.generation);
-        windows::kill_timer(&session.window, TIMER_TRIM);
-        windows::kill_timer(&session.window, TIMER_CALL_REPROBE);
-        windows::kill_timer(&session.window, TIMER_REPLY_SLEEP);
-        let _ = session
-            .webview
-            .set_memory_usage_level(MemoryUsageLevel::Normal);
-        set_rendering(&session.webview, true);
-    }
+    wake_headless(session);
     windows::set_timer(&session.window, TIMER_REPLY_TIMEOUT, REPLY_TIMEOUT_MS);
     let script = inject::quick_reply_script(notif_id, title, text);
     let _ = session.webview.evaluate_script(&script);
+}
+
+/// Wakes a sleeping WebView2 renderer while keeping the Win32 HWND hidden, so
+/// React can mount and act on the page. `finish_quick_reply` re-sleeps it.
+fn wake_headless(session: &mut Session) {
+    if !session.asleep {
+        return;
+    }
+    session.generation = session.generation.wrapping_add(1);
+    session.reply_generation = Some(session.generation);
+    windows::kill_timer(&session.window, TIMER_TRIM);
+    windows::kill_timer(&session.window, TIMER_CALL_REPROBE);
+    windows::kill_timer(&session.window, TIMER_REPLY_SLEEP);
+    let _ = session
+        .webview
+        .set_memory_usage_level(MemoryUsageLevel::Normal);
+    set_rendering(&session.webview, true);
+}
+
+/// Accepts or declines the ringing call shown in the toast. Accepting brings
+/// Parley forward (the call UI lives in the page); declining stays headless.
+pub fn answer_call(
+    session: &mut Session,
+    app_state: &AppState,
+    notif_id: u64,
+    title: &str,
+    accept: bool,
+) {
+    if accept {
+        wake(session, app_state);
+    } else {
+        wake_headless(session);
+    }
+    let script = inject::call_action_script(notif_id, title, accept);
+    let _ = session.webview.evaluate_script(&script);
+    if !accept {
+        finish_quick_reply(session);
+    }
 }
 
 pub fn finish_quick_reply(session: &mut Session) {
