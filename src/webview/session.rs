@@ -428,8 +428,27 @@ pub fn capture_state(session: &Session) -> Option<AccountState> {
 }
 
 pub fn begin_sleep(session: &mut Session, proxy: tao::event_loop::EventLoopProxy<UserEvent>) {
+    begin_sleep_inner(session, proxy, true);
+}
+
+/// Drops WebView2 into low-memory sleep when minimized to the taskbar without
+/// hiding the window into the system tray.
+pub fn begin_minimized_sleep(
+    session: &mut Session,
+    proxy: tao::event_loop::EventLoopProxy<UserEvent>,
+) {
+    begin_sleep_inner(session, proxy, false);
+}
+
+fn begin_sleep_inner(
+    session: &mut Session,
+    proxy: tao::event_loop::EventLoopProxy<UserEvent>,
+    hide_window: bool,
+) {
     if session.asleep {
-        session.window.set_visible(false);
+        if hide_window {
+            session.window.set_visible(false);
+        }
         return;
     }
     session.asleep = true;
@@ -441,8 +460,12 @@ pub fn begin_sleep(session: &mut Session, proxy: tao::event_loop::EventLoopProxy
     windows::kill_timer(&session.window, TIMER_CALL_REPROBE);
     windows::kill_timer(&session.window, TIMER_REPLY_SLEEP);
     windows::kill_timer(&session.window, TIMER_REPLY_TIMEOUT);
-    session.window.set_visible(false);
-    logging::log(&format!("sleep {}", session.account_id));
+    if hide_window {
+        session.window.set_visible(false);
+        logging::log(&format!("sleep {}", session.account_id));
+    } else {
+        logging::log(&format!("minimized sleep {}", session.account_id));
+    }
 
     // Fast native check: if WebView2 is actively outputting audio (call or voice
     // note), keep the media pipeline warm and rely on `IsDocumentPlayingAudioChanged`.
@@ -453,6 +476,30 @@ pub fn begin_sleep(session: &mut Session, proxy: tao::event_loop::EventLoopProxy
 
     // Secondary check catches muted or ringing calls with live WebRTC streams.
     probe_call(session, generation, id, proxy);
+}
+
+pub fn resume_from_minimize(session: &mut Session) {
+    if !session.asleep {
+        return;
+    }
+    session.generation = session.generation.wrapping_add(1);
+    session.reply_generation = None;
+    session.asleep = false;
+    session.warm_for_media = false;
+    session.user_shown = true;
+    windows::kill_timer(&session.window, TIMER_TRIM);
+    windows::kill_timer(&session.window, TIMER_CALL_REPROBE);
+    windows::kill_timer(&session.window, TIMER_REPLY_SLEEP);
+    set_rendering(&session.webview, true);
+    let _ = session
+        .webview
+        .set_memory_usage_level(MemoryUsageLevel::Normal);
+    layout(session);
+    if windows::is_foreground(&session.window) {
+        let _ = session.webview.evaluate_script(inject::focus_script(false));
+        env::move_focus(&session.webview);
+    }
+    logging::log(&format!("resume {}", session.account_id));
 }
 
 fn probe_call(
@@ -588,9 +635,10 @@ pub fn on_timer(
         TIMER_REPLY_SLEEP => {
             let matches_gen = session.reply_generation == Some(session.generation);
             session.reply_generation = None;
+            let not_shown = !session.window.is_visible() || session.window.is_minimized();
             if matches_gen
                 && session.asleep
-                && !session.window.is_visible()
+                && not_shown
                 && !session.warm_for_media
                 && !env::is_playing_audio(&session.webview)
             {
@@ -642,7 +690,7 @@ pub fn finish_quick_reply(session: &mut Session) {
     windows::kill_timer(&session.window, TIMER_REPLY_TIMEOUT);
     if session.asleep
         && session.reply_generation == Some(session.generation)
-        && !session.window.is_visible()
+        && (!session.window.is_visible() || session.window.is_minimized())
     {
         windows::set_timer(&session.window, TIMER_REPLY_SLEEP, REPLY_SLEEP_MS);
     }
@@ -824,7 +872,11 @@ pub fn toggle(
     app_state: &AppState,
     proxy: tao::event_loop::EventLoopProxy<UserEvent>,
 ) {
-    if session.asleep || !session.window.is_visible() || !windows::is_foreground(&session.window) {
+    if session.asleep
+        || !session.window.is_visible()
+        || session.window.is_minimized()
+        || !windows::is_foreground(&session.window)
+    {
         wake(session, app_state);
     } else {
         begin_sleep(session, proxy);

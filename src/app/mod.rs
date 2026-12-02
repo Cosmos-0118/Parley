@@ -344,6 +344,12 @@ fn start(lock: windows::InstanceLock) -> Result<(), String> {
                     if let Some(session) = find_window(&mut sessions, window_id) {
                         if focused {
                             last_active = session.account_id.clone();
+                            if session.asleep
+                                && session.window.is_visible()
+                                && !session.window.is_minimized()
+                            {
+                                session::resume_from_minimize(session);
+                            }
                         }
                         if config.blur_previews_when_unfocused && !session.asleep {
                             let _ = session
@@ -359,11 +365,16 @@ fn start(lock: windows::InstanceLock) -> Result<(), String> {
                 }
                 WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                     if let Some(session) = find_window(&mut sessions, window_id) {
-                        session::layout(session);
-                        if !session.asleep && session.window.is_minimized() {
-                            persist_session_state(session, &mut app_state, &state_path);
-                            last_active = session.account_id.clone();
-                            session::begin_sleep(session, proxy.clone());
+                        if session.window.is_minimized() {
+                            if !session.asleep {
+                                last_active = session.account_id.clone();
+                                session::begin_minimized_sleep(session, proxy.clone());
+                            }
+                        } else {
+                            if session.asleep && session.window.is_visible() {
+                                session::resume_from_minimize(session);
+                            }
+                            session::layout(session);
                         }
                     }
                 }

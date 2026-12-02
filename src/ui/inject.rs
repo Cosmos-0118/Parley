@@ -14,10 +14,10 @@ const PROTECT_BASE: &str = concat!(
     r#"[data-icon="wds-ic-chats"],[data-icon="wds-ic-chats-filled"],"#,
     r#"[aria-label="Chats" i],[aria-label^="Chats," i],[data-testid="chats-tab"],[data-testid="chatlist-tab"],"#,
     r#"[data-icon*="setting" i],[aria-label*="Settings" i],[data-testid*="setting" i],"#,
-    r#"[aria-label*="Profile" i],[data-testid*="profile" i],"#,
-    r#"[data-icon*="call" i],[aria-label="Calls" i],"#,
+    r#"[aria-label*="Profile" i],[data-testid*="profile" i],img[src*="pps.whatsapp.net"],"#,
+    r#"[data-icon*="call" i],[aria-label="Calls" i],[aria-label^="Calls," i],[data-testid*="call" i],"#,
     r#"[data-icon*="archive" i],[aria-label*="Archived" i],"#,
-    r#"[data-icon*="star" i],[aria-label*="Starred" i]"#,
+    r#"[data-icon*="star" i],[aria-label*="Starred" i],[aria-label*="Media" i],[aria-label*="Tools" i]"#,
 );
 
 const STATUS_SEL: &str = concat!(
@@ -50,6 +50,15 @@ const COMMUNITIES_SEL: &str = concat!(
     r#"[data-icon="wds-ic-community-filled"]"#,
 );
 
+const META_AI_IDENTITY_SEL: &str = concat!(
+    r#"[aria-label*="Meta AI" i],[aria-label*="Meta" i],[aria-label="AI" i],[aria-label*=" AI" i],"#,
+    r#"[title*="Meta AI" i],[title*="Meta" i],"#,
+    r#"[data-testid*="meta-ai" i],[data-testid*="meta_ai" i],[data-testid*="ai-tab" i],"#,
+    r#"[data-icon="meta-ai"],[data-icon="meta-ai-ring"],[data-icon*="meta" i],"#,
+    r#"[data-icon*="wds-ic-ai" i],[data-icon*="ai-ring" i],[data-icon*="ai-studio" i],"#,
+    r#"[data-icon*="imagine" i],img[alt*="Meta" i],img[src*="meta" i]"#,
+);
+
 const META_AI_SEL: &str = concat!(
     r#"[aria-label*="Meta AI" i],[aria-label*="Meta" i],[aria-label="AI" i],[aria-label*=" AI" i],"#,
     r#"[title*="Meta AI" i],[title*="Meta" i],"#,
@@ -57,8 +66,8 @@ const META_AI_SEL: &str = concat!(
     r#"[data-icon="meta-ai"],[data-icon="meta-ai-ring"],[data-icon*="meta" i],"#,
     r#"[data-icon*="wds-ic-ai" i],[data-icon*="ai-ring" i],[data-icon*="ai-studio" i],"#,
     r#"[data-icon*="imagine" i],img[alt*="Meta" i],img[src*="meta" i],"#,
-    r#"img[src*="static.whatsapp.net"],img[src^="data:image"],"#,
-    r#"canvas,linearGradient,radialGradient,[style*="gradient" i],[style*="background-image" i]"#,
+    r#"img[src*="static.whatsapp.net"],canvas,linearGradient,radialGradient,"#,
+    r##"[fill*="url(#"],svg [fill^="#"],[style*="gradient" i]"##,
 );
 
 const META_AI_GLOBAL_SEL: &str = concat!(
@@ -655,7 +664,7 @@ fn build_css(config: &crate::config::Config) -> String {
     }
     if !hide_meta_ai {
         protect.push(',');
-        protect.push_str(META_AI_SEL);
+        protect.push_str(META_AI_IDENTITY_SEL);
     }
 
     for (enabled, tab) in [
@@ -669,9 +678,13 @@ fn build_css(config: &crate::config::Config) -> String {
         }
         let target = tab_selector(tab);
         // Hide the entire nav-rail slot container (removes icon, sibling green
-        // unread dot, and empty vertical spacing) plus the control itself.
+        // unread dot, and empty vertical spacing) plus the button itself.
         css.push_str(&format!(
-            "{NAV_RAIL} div:has({target}):not(:has({protect})),{NAV_RAIL} :is({target}){{display:none !important;}}"
+            "{NAV_RAIL} div:has({target}):not(:has({protect})),\
+             {NAV_RAIL} button:has({target}):not(:has({protect})),\
+             {NAV_RAIL} [role=\"button\"]:has({target}):not(:has({protect})),\
+             {NAV_RAIL} button:is({target}),\
+             {NAV_RAIL} [role=\"button\"]:is({target}){{display:none !important;}}"
         ));
     }
 

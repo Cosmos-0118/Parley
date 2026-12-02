@@ -115,6 +115,17 @@ impl Default for Config {
         }
     }
 }
+const LEGACY_HIDE_UI_BLOCK: &str = r#"# Hide these controls. "Channels" and "Communities" also match WhatsApp's
+# internal icon names, so they work in any UI language. Any other entry must
+# match the control's aria-label or title exactly (case-insensitive).
+hide_ui = ["Channels", "Communities"]"#;
+
+const CURRENT_HIDE_UI_BLOCK: &str = r#"# Hide these controls from WhatsApp Web's navigation rail. "Status", "Channels",
+# "Communities", and "Meta AI" match WhatsApp's internal icon names and unread
+# badges too, so they remove the entire tab slot cleanly in any UI language.
+# Any other entry matches the control's aria-label or title (case-insensitive).
+hide_ui = ["Status", "Channels", "Communities", "Meta AI"]"#;
+
 pub fn load(path: &Path) -> Result<Config, String> {
     if !path.exists() {
         if let Some(parent) = path.parent() {
@@ -123,8 +134,12 @@ pub fn load(path: &Path) -> Result<Config, String> {
         fs::write(path, DEFAULT_CONFIG).map_err(|err| err.to_string())?;
     }
 
-    let text =
+    let mut text =
         fs::read_to_string(path).map_err(|err| format!("reading {}: {err}", path.display()))?;
+    if let Some(upgraded) = migrate_legacy_hide_ui(&text) {
+        let _ = fs::write(path, &upgraded);
+        text = upgraded;
+    }
     let mut config: Config =
         toml::from_str(&text).map_err(|err| format!("parsing {}: {err}", path.display()))?;
 
@@ -155,6 +170,18 @@ pub fn load(path: &Path) -> Result<Config, String> {
         .collect();
 
     Ok(config)
+}
+
+fn migrate_legacy_hide_ui(text: &str) -> Option<String> {
+    if text.contains(LEGACY_HIDE_UI_BLOCK) {
+        return Some(text.replacen(LEGACY_HIDE_UI_BLOCK, CURRENT_HIDE_UI_BLOCK, 1));
+    }
+    let legacy_crlf = LEGACY_HIDE_UI_BLOCK.replace('\n', "\r\n");
+    if text.contains(&legacy_crlf) {
+        let current_crlf = CURRENT_HIDE_UI_BLOCK.replace('\n', "\r\n");
+        return Some(text.replacen(&legacy_crlf, &current_crlf, 1));
+    }
+    None
 }
 
 pub fn config_path(root: &Path) -> PathBuf {
@@ -244,6 +271,17 @@ mod tests {
             config.hide_ui,
             vec!["Status", "Channels", "Communities", "Meta AI"]
         );
+    }
+
+    #[test]
+    fn migrates_untouched_legacy_hide_ui_once() {
+        let legacy = format!("start_in_tray = false\n\n{LEGACY_HIDE_UI_BLOCK}\n");
+        let upgraded = migrate_legacy_hide_ui(&legacy).expect("legacy block should migrate");
+        assert!(upgraded.contains(r#"hide_ui = ["Status", "Channels", "Communities", "Meta AI"]"#));
+        // Already migrated or customized configs are left untouched.
+        assert!(migrate_legacy_hide_ui(&upgraded).is_none());
+        let custom = "# Custom comment\nhide_ui = [\"Channels\", \"Communities\"]\n";
+        assert!(migrate_legacy_hide_ui(custom).is_none());
     }
 
     #[test]
