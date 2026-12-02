@@ -4,6 +4,14 @@ All notable changes to Parley are recorded here. The format follows [Keep a Chan
 
 ## Unreleased
 
+## v0.3.0
+
+### Features
+
+- **notifications:** Add incoming-call toast actions (`80c16e8`)
+
+**Full Changelog**: https://github.com/Cosmos-0118/Parley/compare/v0.2.0...v0.3.0
+
 ## v0.2.0
 
 ### Features
