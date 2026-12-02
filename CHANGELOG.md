@@ -4,6 +4,21 @@ All notable changes to Parley are recorded here. The format follows [Keep a Chan
 
 ## Unreleased
 
+## v0.2.0
+
+### Features
+
+- **Interactive side notification pop-ups:** Incoming messages now open in a custom, non-focus-stealing bottom-right pop-up styled for Parley's dark and light themes with Parley's logo, contact/group avatars, coalescing, and up to 3 stacked items.
+- **Click-to-chat & inline quick reply:** Clicking a notification wakes Parley and navigates straight to that conversation. You can also type and send a reply directly from the pop-up—even while Parley is hidden in the tray or minimized—with lock-screen and unsent-draft safeguards.
+
+### Fixes
+
+- **Complete sidebar tab removal:** Hidden navigation rail items now remove the entire slot wrapper (icon, sibling unread green dot, empty vertical gap, and Meta AI's horizontal divider) while protecting Chats, Calls, Settings, Profile, and any unhidden tabs. Default `hide_ui` now includes `["Status", "Channels", "Communities", "Meta AI"]`, with a one-time migration for untouched v0.1.x configs.
+- **Taskbar minimize behavior:** Minimizing Parley or clicking its active taskbar icon now minimizes normally to the taskbar (while still entering low-memory WebView2 sleep) instead of hiding to the system tray. Closing with `×` still hides to the tray.
+- **Clean manifest:** Removed the redundant `package.homepage` field from `Cargo.toml`.
+
+**Full Changelog**: https://github.com/Cosmos-0118/Parley/compare/v0.1.1...v0.2.0
+
 ## v0.1.1
 
 ### Fixes

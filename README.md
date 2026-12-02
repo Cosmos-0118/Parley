@@ -38,7 +38,8 @@ No Electron, no background services.
 - **Per-account proxy.** Route an account through an `http://` or `socks5://` proxy.
 - **Privacy blur.** Blur (or dim) the chat list whenever the window is not in the foreground.
 - **Tracker blocking.** Telemetry and pixel hosts are dropped before the socket opens; the list is yours to edit.
-- **Quieter UI.** Hide Channels and Communities, and strip `backdrop-filter` to fix scroll stutter.
+- **Interactive notifications.** Clean bottom-right side pop-ups with Parley branding, contact avatars, click-to-chat navigation, and inline quick reply without stealing focus.
+- **Quieter UI.** Hide Status, Channels, Communities, and Meta AI cleanly (no leftover badges or gaps), and strip `backdrop-filter` to fix scroll stutter.
 - **Memory controls.** Optional working-set trim while hidden and an optional V8 heap cap.
 - **Single instance.** Launching Parley again forwards to the running copy.
 
@@ -76,7 +77,7 @@ privacy_style = "blur"          # or "veil" for zero GPU cost
 strip_backdrop_blur = true
 trim_working_set_secs = 0       # e.g. 90 on low-RAM machines; 0 disables
 max_js_heap_mb = 0              # 0 = Chromium default, >= 512 if set
-hide_ui = ["Channels", "Communities"]
+hide_ui = ["Status", "Channels", "Communities", "Meta AI"]
 block_urls = ["https://crashlogs.whatsapp.net/", "https://pixel.facebook.com/"]
 
 [[account]]
