@@ -15,7 +15,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2Environment, ICoreWebView2Environment13, ICoreWebView2Environment5,
     ICoreWebView2Environment8, ICoreWebView2EnvironmentOptions, ICoreWebView2FrameInfo2,
     ICoreWebView2Settings3, ICoreWebView2Settings4, ICoreWebView2Settings5, ICoreWebView2Settings6,
-    ICoreWebView2Settings8, ICoreWebView2_13, ICoreWebView2_20, ICoreWebView2_8,
+    ICoreWebView2Settings8, ICoreWebView2_13, ICoreWebView2_20, ICoreWebView2_24, ICoreWebView2_8,
     COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS, COREWEBVIEW2_COLOR,
     COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
     COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT, COREWEBVIEW2_PROCESS_KIND_RENDERER,
@@ -24,8 +24,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 use webview2_com::{
     BrowserProcessExitedEventHandler, CoreWebView2EnvironmentOptions,
     CreateCoreWebView2EnvironmentCompletedHandler, GetProcessExtendedInfosCompletedHandler,
-    IsDocumentPlayingAudioChangedEventHandler, ProcessFailedEventHandler,
-    ProcessInfosChangedEventHandler,
+    IsDocumentPlayingAudioChangedEventHandler, NotificationReceivedEventHandler,
+    ProcessFailedEventHandler, ProcessInfosChangedEventHandler,
 };
 use windows::core::{Interface, HSTRING, PCWSTR};
 use wry::WebViewExtWindows;
@@ -298,6 +298,18 @@ pub fn configure_webview(
             ));
             let mut token = 0i64;
             let _ = wv8.add_IsDocumentPlayingAudioChanged(&handler, &mut token);
+        }
+
+        if let Ok(wv24) = core.cast::<ICoreWebView2_24>() {
+            let handler =
+                NotificationReceivedEventHandler::create(Box::new(move |_sender, args| {
+                    if let Some(args) = args {
+                        let _ = args.SetHandled(true);
+                    }
+                    Ok(())
+                }));
+            let mut token = 0i64;
+            let _ = wv24.add_NotificationReceived(&handler, &mut token);
         }
 
         let crash_proxy = proxy;

@@ -32,10 +32,11 @@ trim_working_set_secs = 0
 # Optional V8 old-space heap cap in MiB (0 = Chromium default, >= 512 if set).
 max_js_heap_mb = 0
 
-# Hide these controls. "Channels" and "Communities" also match WhatsApp's
-# internal icon names, so they work in any UI language. Any other entry must
-# match the control's aria-label or title exactly (case-insensitive).
-hide_ui = ["Channels", "Communities"]
+# Hide these controls from WhatsApp Web's navigation rail. "Status", "Channels",
+# "Communities", and "Meta AI" match WhatsApp's internal icon names and unread
+# badges too, so they remove the entire tab slot cleanly in any UI language.
+# Any other entry matches the control's aria-label or title (case-insensitive).
+hide_ui = ["Status", "Channels", "Communities", "Meta AI"]
 
 # Dropped in the WebView2 process, before the socket opens.
 # * A value containing :// matches the start of the URL (and its http twin).
@@ -91,7 +92,12 @@ impl Default for Config {
             strip_backdrop_blur: true,
             trim_working_set_secs: 0,
             max_js_heap_mb: 0,
-            hide_ui: vec!["Channels".into(), "Communities".into()],
+            hide_ui: vec![
+                "Status".into(),
+                "Channels".into(),
+                "Communities".into(),
+                "Meta AI".into(),
+            ],
             block_urls: vec![
                 "https://crashlogs.whatsapp.net/".into(),
                 "https://graph.facebook.com/".into(),
@@ -234,6 +240,10 @@ mod tests {
         assert_eq!(config.account[0].id, "personal");
         assert!(config.strip_backdrop_blur);
         assert!(!config.block_urls.is_empty());
+        assert_eq!(
+            config.hide_ui,
+            vec!["Status", "Channels", "Communities", "Meta AI"]
+        );
     }
 
     #[test]

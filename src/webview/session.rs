@@ -29,10 +29,14 @@ pub const TIMER_TRIM: usize = titlebar::TIMER_ID_BASE + 1;
 pub const TIMER_CALL_REPROBE: usize = titlebar::TIMER_ID_BASE + 2;
 pub const TIMER_CRASH_RECOVER: usize = titlebar::TIMER_ID_BASE + 3;
 pub const TIMER_RESUME_NUDGE: usize = titlebar::TIMER_ID_BASE + 4;
+pub const TIMER_REPLY_SLEEP: usize = titlebar::TIMER_ID_BASE + 5;
+pub const TIMER_REPLY_TIMEOUT: usize = titlebar::TIMER_ID_BASE + 6;
 
 const CALL_REPROBE_MS: u32 = 15_000;
 const CRASH_DEBOUNCE_MS: u32 = 500;
 const RESUME_SETTLE_MS: u32 = 1_500;
+const REPLY_SLEEP_MS: u32 = 650;
+const REPLY_TIMEOUT_MS: u32 = 5_000;
 const CRASH_WINDOW: Duration = Duration::from_secs(60);
 const MAX_CRASH_RELOADS: usize = 3;
 
@@ -51,6 +55,8 @@ pub struct Session {
     pub needs_place: bool,
     pub dark: bool,
     pub generation: u64,
+    pub reply_generation: Option<u64>,
+    pub pending_reply_notif_id: Option<u64>,
     pub title: String,
     crash_times: Vec<Instant>,
     pending_crash_kind: Option<i32>,
@@ -154,6 +160,8 @@ pub fn open(
         needs_place,
         dark: initial_dark,
         generation: 0,
+        reply_generation: None,
+        pending_reply_notif_id: None,
         title: format!("Parley — {}", account.label),
         crash_times: Vec::new(),
         pending_crash_kind: None,
@@ -232,20 +240,10 @@ fn build_webview(
         .with_scroll_bar_style(ScrollBarStyle::FluentOverlay)
         .with_background_color(bg)
         .with_initialization_script(script)
-        .with_ipc_handler(move |request| match request.body().as_str() {
-            "theme:dark" => {
-                let _ = theme_proxy.send_event(UserEvent::Theme {
-                    id: window_id,
-                    dark: true,
-                });
+        .with_ipc_handler(move |request| {
+            if let Some(ev) = parse_page_ipc(window_id, request.body()) {
+                let _ = theme_proxy.send_event(ev);
             }
-            "theme:light" => {
-                let _ = theme_proxy.send_event(UserEvent::Theme {
-                    id: window_id,
-                    dark: false,
-                });
-            }
-            _ => {}
         })
         .with_permission_handler(decide_permission)
         .with_navigation_handler(|url| {
@@ -280,6 +278,50 @@ fn build_webview(
     builder
         .build_as_child(window)
         .map_err(|err| format!("{err}\n\nWebView2 runtime: {}", crate::WEBVIEW2_BOOTSTRAP))
+}
+
+fn parse_page_ipc(window_id: WindowId, body: &str) -> Option<UserEvent> {
+    if body == "theme:dark" {
+        return Some(UserEvent::Theme {
+            id: window_id,
+            dark: true,
+        });
+    }
+    if body == "theme:light" {
+        return Some(UserEvent::Theme {
+            id: window_id,
+            dark: false,
+        });
+    }
+    if let Some(rest) = body.strip_prefix("notif:") {
+        let mut parts = rest.splitn(5, '|');
+        let notif_id = parts.next()?.parse::<u64>().ok()?;
+        let tag = inject::decode_uri_component(parts.next()?);
+        let title = inject::decode_uri_component(parts.next()?);
+        let msg = inject::decode_uri_component(parts.next()?);
+        let icon = inject::decode_uri_component(parts.next()?);
+        return Some(UserEvent::Notification {
+            id: window_id,
+            notif_id,
+            tag,
+            title,
+            body: msg,
+            icon,
+        });
+    }
+    if let Some(rest) = body.strip_prefix("reply_result:") {
+        let mut parts = rest.splitn(3, '|');
+        let notif_id = parts.next()?.parse::<u64>().ok()?;
+        let ok = parts.next()? == "1";
+        let reason = inject::decode_uri_component(parts.next().unwrap_or(""));
+        return Some(UserEvent::ReplyResult {
+            id: window_id,
+            notif_id,
+            ok,
+            reason,
+        });
+    }
+    None
 }
 
 fn decide_permission(kind: PermissionKind) -> PermissionResponse {
@@ -392,10 +434,13 @@ pub fn begin_sleep(session: &mut Session, proxy: tao::event_loop::EventLoopProxy
     }
     session.asleep = true;
     session.generation = session.generation.wrapping_add(1);
+    session.reply_generation = None;
     let generation = session.generation;
     let id = session.window.id();
     windows::kill_timer(&session.window, TIMER_TRIM);
     windows::kill_timer(&session.window, TIMER_CALL_REPROBE);
+    windows::kill_timer(&session.window, TIMER_REPLY_SLEEP);
+    windows::kill_timer(&session.window, TIMER_REPLY_TIMEOUT);
     session.window.set_visible(false);
     logging::log(&format!("sleep {}", session.account_id));
 
@@ -512,6 +557,7 @@ pub fn on_audio_changed(
 pub fn on_timer(
     session: &mut Session,
     timer_id: usize,
+    config: &Config,
     proxy: tao::event_loop::EventLoopProxy<UserEvent>,
 ) {
     match timer_id {
@@ -539,7 +585,66 @@ pub fn on_timer(
                 layout(session);
             }
         }
+        TIMER_REPLY_SLEEP => {
+            let matches_gen = session.reply_generation == Some(session.generation);
+            session.reply_generation = None;
+            if matches_gen
+                && session.asleep
+                && !session.window.is_visible()
+                && !session.warm_for_media
+                && !env::is_playing_audio(&session.webview)
+            {
+                enter_low_memory_sleep(session, config);
+            }
+        }
+        TIMER_REPLY_TIMEOUT => {
+            if let Some(notif_id) = session.pending_reply_notif_id.take() {
+                let _ = proxy.send_event(UserEvent::ReplyResult {
+                    id: session.window.id(),
+                    notif_id,
+                    ok: false,
+                    reason: "Reply timed out".into(),
+                });
+            }
+        }
         _ => {}
+    }
+}
+
+pub fn open_notification(session: &mut Session, app_state: &AppState, notif_id: u64, title: &str) {
+    wake(session, app_state);
+    let script = inject::open_notification_script(notif_id, title);
+    let _ = session.webview.evaluate_script(&script);
+}
+
+pub fn begin_quick_reply(session: &mut Session, notif_id: u64, title: &str, text: &str) {
+    session.pending_reply_notif_id = Some(notif_id);
+    if session.asleep {
+        // Wake the WebView2 renderer headlessly (keeping the Win32 HWND hidden)
+        // so React mounts the target chat and flushes the outgoing message.
+        session.generation = session.generation.wrapping_add(1);
+        session.reply_generation = Some(session.generation);
+        windows::kill_timer(&session.window, TIMER_TRIM);
+        windows::kill_timer(&session.window, TIMER_CALL_REPROBE);
+        windows::kill_timer(&session.window, TIMER_REPLY_SLEEP);
+        let _ = session
+            .webview
+            .set_memory_usage_level(MemoryUsageLevel::Normal);
+        set_rendering(&session.webview, true);
+    }
+    windows::set_timer(&session.window, TIMER_REPLY_TIMEOUT, REPLY_TIMEOUT_MS);
+    let script = inject::quick_reply_script(notif_id, title, text);
+    let _ = session.webview.evaluate_script(&script);
+}
+
+pub fn finish_quick_reply(session: &mut Session) {
+    session.pending_reply_notif_id = None;
+    windows::kill_timer(&session.window, TIMER_REPLY_TIMEOUT);
+    if session.asleep
+        && session.reply_generation == Some(session.generation)
+        && !session.window.is_visible()
+    {
+        windows::set_timer(&session.window, TIMER_REPLY_SLEEP, REPLY_SLEEP_MS);
     }
 }
 
@@ -679,11 +784,13 @@ pub fn rebuild_after_browser_exit(
 
 pub fn wake(session: &mut Session, app_state: &AppState) {
     session.generation = session.generation.wrapping_add(1);
+    session.reply_generation = None;
     session.asleep = false;
     session.warm_for_media = false;
     session.user_shown = true;
     windows::kill_timer(&session.window, TIMER_TRIM);
     windows::kill_timer(&session.window, TIMER_CALL_REPROBE);
+    windows::kill_timer(&session.window, TIMER_REPLY_SLEEP);
     set_rendering(&session.webview, true);
     let _ = session
         .webview
@@ -738,6 +845,8 @@ pub fn shutdown(session: &Session) {
     windows::kill_timer(&session.window, TIMER_CALL_REPROBE);
     windows::kill_timer(&session.window, TIMER_CRASH_RECOVER);
     windows::kill_timer(&session.window, TIMER_RESUME_NUDGE);
+    windows::kill_timer(&session.window, TIMER_REPLY_SLEEP);
+    windows::kill_timer(&session.window, TIMER_REPLY_TIMEOUT);
     env::close_controller(&session.webview);
 }
 
@@ -775,5 +884,44 @@ mod tests {
             0,
         );
         assert!(args.contains("--proxy-server=socks5://127.0.0.1:9050"));
+    }
+
+    #[test]
+    fn parses_page_notification_and_reply_ipc() {
+        let id = unsafe { std::mem::transmute::<u64, WindowId>(42) };
+        match parse_page_ipc(
+            id,
+            "notif:7|120363%40g.us|Not-so-a-ssure|Julian%20Class%3A%20Photo|data%3Aimage%2Fwebp%3Bbase64%2CAA",
+        ) {
+            Some(UserEvent::Notification {
+                notif_id,
+                tag,
+                title,
+                body,
+                icon,
+                ..
+            }) => {
+                assert_eq!(notif_id, 7);
+                assert_eq!(tag, "120363@g.us");
+                assert_eq!(title, "Not-so-a-ssure");
+                assert_eq!(body, "Julian Class: Photo");
+                assert_eq!(icon, "data:image/webp;base64,AA");
+            }
+            _ => panic!("expected Notification event"),
+        }
+
+        match parse_page_ipc(id, "reply_result:7|0|Unsent%20draft%20in%20chat") {
+            Some(UserEvent::ReplyResult {
+                notif_id,
+                ok,
+                reason,
+                ..
+            }) => {
+                assert_eq!(notif_id, 7);
+                assert!(!ok);
+                assert_eq!(reason, "Unsent draft in chat");
+            }
+            _ => panic!("expected ReplyResult event"),
+        }
     }
 }

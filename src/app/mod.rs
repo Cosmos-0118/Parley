@@ -13,6 +13,7 @@ use tao::event_loop::{
 use tao::window::WindowId;
 use tray_icon::menu::MenuEvent;
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconEvent};
+use wry::WebViewExtWindows;
 
 use crate::config::{self, Config};
 use crate::logging;
@@ -20,6 +21,7 @@ use crate::paths;
 use crate::platform::windows::{self, Instance};
 use crate::state::AppState;
 use crate::ui::inject;
+use crate::ui::toast::ToastManager;
 use crate::webview::env::EnvPool;
 use crate::webview::session::{self, Session};
 
@@ -120,6 +122,7 @@ fn start(lock: windows::InstanceLock) -> Result<(), String> {
     })));
 
     let mut tray_icon: Option<TrayIcon> = None;
+    let mut toast = ToastManager::new(app_state.is_dark(&last_active));
     let mut last_toggle = Instant::now() - Duration::from_secs(5);
     let _lock = lock;
     let _hotkey_manager = hotkey_manager;
@@ -165,6 +168,7 @@ fn start(lock: windows::InstanceLock) -> Result<(), String> {
                     &mut env_pool,
                     &mut sessions,
                     &mut last_active,
+                    &mut toast,
                     proxy.clone(),
                     control_flow,
                     &mut tray_icon,
@@ -183,6 +187,9 @@ fn start(lock: windows::InstanceLock) -> Result<(), String> {
                 UserEvent::Theme { id, dark } => {
                     if let Some(session) = find_window(&mut sessions, id) {
                         session::apply_theme(session, dark);
+                        if session.account_id == last_active {
+                            toast.set_theme(dark);
+                        }
                         if let Some(entry) = app_state.accounts.get_mut(&session.account_id) {
                             entry.dark = dark;
                         } else if let Some(captured) = session::capture_state(session) {
@@ -209,7 +216,7 @@ fn start(lock: windows::InstanceLock) -> Result<(), String> {
                 }
                 UserEvent::Timer { id, timer_id } => {
                     if let Some(session) = find_window(&mut sessions, id) {
-                        session::on_timer(session, timer_id, proxy.clone());
+                        session::on_timer(session, timer_id, &config, proxy.clone());
                     }
                 }
                 UserEvent::PowerResume => {
@@ -224,6 +231,7 @@ fn start(lock: windows::InstanceLock) -> Result<(), String> {
                     }
                 }
                 UserEvent::BrowserExited { env_key } => {
+                    toast.on_browser_exited(&env_key);
                     if !windows::is_shutting_down() {
                         if let Some(pool) = env_pool.as_mut() {
                             pool.invalidate(&env_key);
@@ -240,6 +248,87 @@ fn start(lock: windows::InstanceLock) -> Result<(), String> {
                         }
                     }
                 }
+                UserEvent::Notification {
+                    id,
+                    notif_id,
+                    tag,
+                    title,
+                    body,
+                    icon,
+                } => {
+                    if let Some(session) = find_window(&mut sessions, id) {
+                        let environment = session.webview.environment();
+                        let env_key = session.env_key.clone();
+                        let account_id = session.account_id.clone();
+                        let account_label = session.label.clone();
+                        let show_account = config.account.len() > 1;
+                        toast.set_theme(session.dark);
+                        toast.notify(
+                            &environment,
+                            &env_key,
+                            proxy.clone(),
+                            id,
+                            account_id,
+                            account_label,
+                            show_account,
+                            notif_id,
+                            tag,
+                            title,
+                            body,
+                            icon,
+                        );
+                    }
+                }
+                UserEvent::ReplyResult {
+                    id,
+                    notif_id,
+                    ok,
+                    reason,
+                } => {
+                    if let Some(session) = find_window(&mut sessions, id) {
+                        session::finish_quick_reply(session);
+                    }
+                    toast.finish_reply(id, notif_id, ok, reason);
+                }
+                UserEvent::ToastReady => toast.on_ready(),
+                UserEvent::ToastResize(height) => toast.on_resize(height),
+                UserEvent::ToastOpen(uid) => {
+                    if let Some(item) = toast.peek_for_open(uid) {
+                        // Wake and foreground Parley BEFORE hiding the popup so our
+                        // process retains Windows foreground ownership without flashing.
+                        if let Some(session) = find_window(&mut sessions, item.window_id) {
+                            last_active = session.account_id.clone();
+                            session::open_notification(
+                                session,
+                                &app_state,
+                                item.notif_id,
+                                &item.title,
+                            );
+                        }
+                        toast.finish_open(uid);
+                    }
+                }
+                UserEvent::ToastReply { uid, text } => {
+                    if let Some(item) = toast.begin_reply(uid) {
+                        if let Some(session) = find_window(&mut sessions, item.window_id) {
+                            session::begin_quick_reply(session, item.notif_id, &item.title, &text);
+                        } else {
+                            toast.finish_reply(
+                                item.window_id,
+                                item.notif_id,
+                                false,
+                                "Session unavailable".into(),
+                            );
+                        }
+                    }
+                }
+                UserEvent::ToastFocusItem(uid) => toast.on_focus_item(uid),
+                UserEvent::ToastDismiss(uid) => toast.dismiss(uid),
+                UserEvent::ToastDismissAll => toast.dismiss_all(),
+                UserEvent::ToastHover(hovering) => toast.on_hover(hovering),
+                UserEvent::ToastTyping(typing) => toast.on_typing(typing),
+                UserEvent::ToastDeactivated => toast.on_deactivated(),
+                UserEvent::ToastTimer(timer_id) => toast.on_timer(timer_id),
             },
             Event::WindowEvent {
                 window_id, event, ..
@@ -332,12 +421,14 @@ fn handle_menu(
     env_pool: &mut Option<EnvPool>,
     sessions: &mut Vec<Session>,
     last_active: &mut String,
+    toast: &mut ToastManager,
     proxy: EventLoopProxy<UserEvent>,
     control_flow: &mut ControlFlow,
     tray_icon: &mut Option<TrayIcon>,
 ) {
     if id == "quit" {
         windows::set_shutting_down(true);
+        toast.shutdown();
         for session in sessions.iter() {
             if let Some(captured) = session::capture_state(session) {
                 app_state
