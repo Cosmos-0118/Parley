@@ -2,32 +2,36 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::app::event::UserEvent;
-use crate::config::{Config, ParsedProxy};
+use crate::config::{Config, ParsedProxy, WHATSAPP_URL};
 use crate::logging;
 use crate::paths;
 use crate::platform::windows::{self as win, WebViewJob};
 use tao::event_loop::EventLoopProxy;
 use tao::window::WindowId;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2Controller2, ICoreWebView2Controller3,
-    ICoreWebView2Environment, ICoreWebView2Environment13, ICoreWebView2Environment5,
-    ICoreWebView2Environment8, ICoreWebView2EnvironmentOptions, ICoreWebView2FrameInfo2,
-    ICoreWebView2Settings3, ICoreWebView2Settings4, ICoreWebView2Settings5, ICoreWebView2Settings6,
-    ICoreWebView2Settings8, ICoreWebView2_13, ICoreWebView2_20, ICoreWebView2_24, ICoreWebView2_8,
-    COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS, COREWEBVIEW2_COLOR,
-    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
-    COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT, COREWEBVIEW2_PROCESS_KIND_RENDERER,
-    COREWEBVIEW2_SCROLLBAR_STYLE_FLUENT_OVERLAY,
+    CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller2,
+    ICoreWebView2Controller3, ICoreWebView2Environment, ICoreWebView2Environment13,
+    ICoreWebView2Environment5, ICoreWebView2Environment8, ICoreWebView2EnvironmentOptions,
+    ICoreWebView2FrameInfo2, ICoreWebView2Profile4, ICoreWebView2Settings3, ICoreWebView2Settings4,
+    ICoreWebView2Settings5, ICoreWebView2Settings6, ICoreWebView2Settings8, ICoreWebView2_13,
+    ICoreWebView2_20, ICoreWebView2_24, ICoreWebView2_8, COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS,
+    COREWEBVIEW2_COLOR, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+    COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+    COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
+    COREWEBVIEW2_PROCESS_KIND_RENDERER, COREWEBVIEW2_SCROLLBAR_STYLE_FLUENT_OVERLAY,
 };
 use webview2_com::{
     BrowserProcessExitedEventHandler, CoreWebView2EnvironmentOptions,
     CreateCoreWebView2EnvironmentCompletedHandler, GetProcessExtendedInfosCompletedHandler,
-    IsDocumentPlayingAudioChangedEventHandler, NotificationReceivedEventHandler,
-    ProcessFailedEventHandler, ProcessInfosChangedEventHandler,
+    IsDocumentPlayingAudioChangedEventHandler, NotificationCloseRequestedEventHandler,
+    NotificationReceivedEventHandler, ProcessFailedEventHandler, ProcessInfosChangedEventHandler,
+    SetPermissionStateCompletedHandler,
 };
-use windows::core::{Interface, HSTRING, PCWSTR};
+use windows::core::{Interface, HSTRING, PCWSTR, PWSTR};
+use windows::Win32::System::Com::CoTaskMemFree;
 use wry::WebViewExtWindows;
 pub struct EnvPool {
     shared: HashMap<String, ICoreWebView2Environment>,
@@ -300,12 +304,66 @@ pub fn configure_webview(
             let _ = wv8.add_IsDocumentPlayingAudioChanged(&handler, &mut token);
         }
 
+        grant_notification_permission(&core);
+
         if let Ok(wv24) = core.cast::<ICoreWebView2_24>() {
+            let notif_proxy = proxy.clone();
+            // Service Worker / non-intercepted notifications arrive here. Forward
+            // them to Parley's own toast instead of dropping them.
             let handler =
                 NotificationReceivedEventHandler::create(Box::new(move |_sender, args| {
-                    if let Some(args) = args {
-                        let _ = args.SetHandled(true);
-                    }
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let _ = args.SetHandled(true);
+                    let Ok(notif) = args.Notification() else {
+                        return Ok(());
+                    };
+                    let _ = notif.ReportShown();
+
+                    let mut tag = PWSTR::null();
+                    let mut title = PWSTR::null();
+                    let mut body = PWSTR::null();
+                    let mut icon = PWSTR::null();
+                    let _ = notif.Tag(&mut tag);
+                    let _ = notif.Title(&mut title);
+                    let _ = notif.Body(&mut body);
+                    let _ = notif.IconUri(&mut icon);
+                    let (tag, title, body, icon) = (
+                        take_pwstr(tag),
+                        take_pwstr(title),
+                        take_pwstr(body),
+                        take_pwstr(icon),
+                    );
+
+                    let notif_id = NATIVE_NOTIF_ID.fetch_add(1, Ordering::Relaxed);
+                    let close_proxy = notif_proxy.clone();
+                    let close = NotificationCloseRequestedEventHandler::create(Box::new(
+                        move |_sender, _args| {
+                            let _ = close_proxy.send_event(UserEvent::NotificationClosed {
+                                id: window_id,
+                                notif_id,
+                            });
+                            Ok(())
+                        },
+                    ));
+                    let mut close_token = 0i64;
+                    let _ = notif.add_CloseRequested(&close, &mut close_token);
+
+                    logging::log("native WebView2 notification forwarded to toast");
+                    let icon = if icon.starts_with("https://") || icon.starts_with("data:") {
+                        icon
+                    } else {
+                        String::new()
+                    };
+                    let _ = notif_proxy.send_event(UserEvent::Notification {
+                        id: window_id,
+                        notif_id,
+                        tag,
+                        title,
+                        body,
+                        icon,
+                    });
                     Ok(())
                 }));
             let mut token = 0i64;
@@ -329,6 +387,49 @@ pub fn configure_webview(
         let mut token = 0i64;
         let _ = core.add_ProcessFailed(&handler, &mut token);
     }
+}
+
+/// Ids for notifications that did not come through the injected `Notification`
+/// shim. High bit set so they can never collide with the page's counter.
+static NATIVE_NOTIF_ID: AtomicU64 = AtomicU64::new((1 << 63) + 1);
+
+fn take_pwstr(ptr: PWSTR) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let text = unsafe { ptr.to_string().unwrap_or_default() };
+    unsafe { CoTaskMemFree(Some(ptr.0 as _)) };
+    text
+}
+
+/// Pre-grants the notifications permission for WhatsApp Web in the profile, so
+/// Service Worker `Notification.permission` and `permissions.query` report
+/// "granted" instead of the default "prompt".
+fn grant_notification_permission(core: &ICoreWebView2) {
+    let Ok(wv13) = core.cast::<ICoreWebView2_13>() else {
+        return;
+    };
+    let Ok(profile) = (unsafe { wv13.Profile() }) else {
+        return;
+    };
+    let Ok(profile4) = profile.cast::<ICoreWebView2Profile4>() else {
+        return;
+    };
+    let origin = HSTRING::from(WHATSAPP_URL.trim_end_matches('/'));
+    let handler = SetPermissionStateCompletedHandler::create(Box::new(|result| {
+        if let Err(err) = result {
+            logging::log(&format!("notification permission grant failed: {err}"));
+        }
+        Ok(())
+    }));
+    let _ = unsafe {
+        profile4.SetPermissionState(
+            COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
+            &origin,
+            COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+            &handler,
+        )
+    };
 }
 
 pub fn apply_theme_colors(webview: &wry::WebView, dark: bool) {

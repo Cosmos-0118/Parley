@@ -47,14 +47,23 @@ pub(crate) enum UserEvent {
         id: WindowId,
         notif_id: u64,
     },
+    /// Avatar that resolved after the notification itself was delivered.
+    NotificationIcon {
+        id: WindowId,
+        notif_id: u64,
+        icon: String,
+    },
     ReplyResult {
         id: WindowId,
         notif_id: u64,
         ok: bool,
         reason: String,
     },
-    ToastReady,
-    ToastResize(u32),
+    ToastReady(u64),
+    ToastResize {
+        host_id: u64,
+        height: u32,
+    },
     ToastOpen(u64),
     ToastReply {
         uid: u64,
@@ -69,6 +78,10 @@ pub(crate) enum UserEvent {
     ToastDismissAll,
     ToastHover(bool),
     ToastTyping(bool),
-    ToastDeactivated,
-    ToastTimer(usize),
+    ToastDeactivated(u64),
+    ToastProcessFailed(u64),
+    ToastTimer {
+        host_id: u64,
+        timer_id: usize,
+    },
 }

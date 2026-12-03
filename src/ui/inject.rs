@@ -120,9 +120,42 @@ pub fn initialization_script(config: &crate::config::Config) -> String {
   var nextNotifId = 1;
   var MAX_NOTIFS = 32;
 
+  // Replaces unpaired UTF-16 surrogates (e.g. an emoji cut at a preview
+  // boundary) so encodeURIComponent never throws URIError and blanks the field.
+  function wellFormed(s) {{
+    var out = "";
+    for (var i = 0; i < s.length; i++) {{
+      var c = s.charCodeAt(i);
+      if (c >= 0xD800 && c <= 0xDBFF) {{
+        var n = s.charCodeAt(i + 1);
+        if (n >= 0xDC00 && n <= 0xDFFF) {{ out += s.charAt(i) + s.charAt(i + 1); i++; }}
+        else out += "�";
+      }} else if (c >= 0xDC00 && c <= 0xDFFF) out += "�";
+      else out += s.charAt(i);
+    }}
+    return out;
+  }}
+
   function enc(v) {{
-    try {{ return encodeURIComponent(String(v == null ? "" : v)); }}
-    catch (e) {{ return ""; }}
+    var s = String(v == null ? "" : v);
+    try {{ return encodeURIComponent(s); }}
+    catch (e) {{
+      try {{ return encodeURIComponent(wellFormed(s)); }} catch (e2) {{ return ""; }}
+    }}
+  }}
+
+  function postIpc(msg) {{
+    try {{
+      if (window.ipc && typeof window.ipc.postMessage === "function") {{
+        window.ipc.postMessage(msg);
+        return true;
+      }}
+      if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === "function") {{
+        window.chrome.webview.postMessage(msg);
+        return true;
+      }}
+    }} catch (e) {{}}
+    return false;
   }}
 
   function avatarToDataUrl(url) {{
@@ -131,7 +164,7 @@ pub fn initialization_script(config: &crate::config::Config) -> String {
       if (url.indexOf("data:") === 0) return resolve(url.length <= 65536 ? url : "");
       var done = false;
       var finish = function (val) {{ if (!done) {{ done = true; resolve(val || ""); }} }};
-      var timer = setTimeout(function () {{ finish(""); }}, 350);
+      var timer = setTimeout(function () {{ finish(""); }}, 2500);
       var img = new Image();
       if (url.indexOf("blob:") !== 0) img.crossOrigin = "anonymous";
       img.onload = function () {{
@@ -309,14 +342,18 @@ pub fn initialization_script(config: &crate::config::Config) -> String {
       if (typeof self.onshow === "function") {{
         try {{ self.onshow.call(self, new Event("show")); }} catch (e) {{}}
       }}
-      if (!window.ipc) return;
-      avatarToDataUrl(self.icon).then(function (dataUrl) {{
-        try {{
-          window.ipc.postMessage(
-            "notif:" + id + "|" + enc(self.tag) + "|" + enc(self.title) + "|" + enc(self.body) + "|" + enc(dataUrl)
-          );
-        }} catch (e) {{}}
-      }});
+      // Never gate delivery on the avatar: a hidden renderer clamps timers and
+      // can stall image decode. Post now (microtasks are never throttled) and
+      // follow up with the avatar once it resolves.
+      var inlineIcon = (self.icon.indexOf("data:") === 0 && self.icon.length <= 65536) ? self.icon : "";
+      postIpc(
+        "notif:" + id + "|" + enc(self.tag) + "|" + enc(self.title) + "|" + enc(self.body) + "|" + enc(inlineIcon)
+      );
+      if (!inlineIcon && self.icon && self.icon.indexOf("data:") !== 0) {{
+        avatarToDataUrl(self.icon).then(function (dataUrl) {{
+          if (dataUrl) postIpc("notif_icon:" + id + "|" + enc(dataUrl));
+        }}).catch(function () {{}});
+      }}
     }});
   }}
 
@@ -356,7 +393,7 @@ pub fn initialization_script(config: &crate::config::Config) -> String {
     return true;
   }};
   ParleyNotification.prototype.close = function () {{
-    try {{ if (window.ipc) window.ipc.postMessage("notif_close:" + this._id); }} catch (e) {{}}
+    postIpc("notif_close:" + this._id);
     if (typeof this.onclose === "function") {{
       try {{ this.onclose.call(this, new Event("close")); }} catch (e) {{}}
     }}
@@ -371,6 +408,40 @@ pub fn initialization_script(config: &crate::config::Config) -> String {
   }} catch (e) {{
     window.Notification = ParleyNotification;
   }}
+
+  // Parley always grants notifications; keep permission probes consistent with
+  // the stubbed Notification.permission so WhatsApp never falls back to "prompt".
+  try {{
+    if (navigator.permissions && typeof navigator.permissions.query === "function") {{
+      var nativeQuery = navigator.permissions.query.bind(navigator.permissions);
+      navigator.permissions.query = function (desc) {{
+        var p = nativeQuery(desc);
+        if (!desc || desc.name !== "notifications") return p;
+        return p.then(function (status) {{
+          if (status && status.state !== "denied" && status.state !== "granted") {{
+            return {{
+              state: "granted",
+              name: "notifications",
+              onchange: null,
+              addEventListener: function () {{}},
+              removeEventListener: function () {{}},
+              dispatchEvent: function () {{ return false; }}
+            }};
+          }}
+          return status;
+        }}, function () {{
+          return {{
+            state: "granted",
+            name: "notifications",
+            onchange: null,
+            addEventListener: function () {{}},
+            removeEventListener: function () {{}},
+            dispatchEvent: function () {{ return false; }}
+          }};
+        }});
+      }};
+    }}
+  }} catch (e) {{}}
 
   try {{
     if (typeof ServiceWorkerRegistration !== "undefined" && ServiceWorkerRegistration.prototype) {{
@@ -841,6 +912,31 @@ mod tests {
         assert!(script.contains("ParleyNotification"));
         assert!(script.contains("__parleyOpenNotif"));
         assert!(script.contains("__parleyQuickReply"));
+    }
+
+    #[test]
+    fn notification_ipc_never_waits_on_avatar_and_is_surrogate_safe() {
+        let script = initialization_script(&Config::default());
+        // notif: is posted immediately; the avatar follows via notif_icon:.
+        let notif = script.find(r#""notif:" + id"#).expect("notif post");
+        let avatar_call = script
+            .find("avatarToDataUrl(self.icon).then")
+            .expect("async avatar");
+        assert!(
+            notif < avatar_call,
+            "notif: must not be gated on the avatar"
+        );
+        assert!(script.contains(r#""notif_icon:" + id"#));
+        assert!(script.contains("inlineIcon"));
+        // Falls back to the raw WebView2 bridge when window.ipc is missing.
+        assert!(script.contains("function postIpc(msg)"));
+        assert!(script.contains("window.chrome.webview.postMessage(msg)"));
+        // Lone surrogates are replaced instead of blanking title/body.
+        assert!(script.contains("function wellFormed(s)"));
+        assert!(script.contains(r#""�""#));
+        // Notification permission probes agree with the stubbed permission.
+        assert!(script.contains("navigator.permissions.query"));
+        assert!(script.contains(r#"state: "granted""#));
     }
 
     #[test]

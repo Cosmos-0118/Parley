@@ -290,8 +290,12 @@ fn start(lock: windows::InstanceLock) -> Result<(), String> {
                     }
                     toast.finish_reply(id, notif_id, ok, reason);
                 }
-                UserEvent::ToastReady => toast.on_ready(),
-                UserEvent::ToastResize(height) => toast.on_resize(height),
+                UserEvent::NotificationIcon { id, notif_id, icon } => {
+                    toast.update_icon(id, notif_id, icon)
+                }
+                UserEvent::ToastProcessFailed(host_id) => toast.on_process_failed(host_id),
+                UserEvent::ToastReady(host_id) => toast.on_ready(host_id),
+                UserEvent::ToastResize { host_id, height } => toast.on_resize(host_id, height),
                 UserEvent::ToastOpen(uid) => {
                     if let Some(item) = toast.peek_for_open(uid) {
                         // Wake and foreground Parley BEFORE hiding the popup so our
@@ -345,8 +349,8 @@ fn start(lock: windows::InstanceLock) -> Result<(), String> {
                 UserEvent::ToastDismissAll => toast.dismiss_all(),
                 UserEvent::ToastHover(hovering) => toast.on_hover(hovering),
                 UserEvent::ToastTyping(typing) => toast.on_typing(typing),
-                UserEvent::ToastDeactivated => toast.on_deactivated(),
-                UserEvent::ToastTimer(timer_id) => toast.on_timer(timer_id),
+                UserEvent::ToastDeactivated(host_id) => toast.on_deactivated(host_id),
+                UserEvent::ToastTimer { host_id, timer_id } => toast.on_timer(host_id, timer_id),
             },
             Event::WindowEvent {
                 window_id, event, ..

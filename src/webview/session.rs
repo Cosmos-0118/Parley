@@ -299,13 +299,26 @@ fn parse_page_ipc(window_id: WindowId, body: &str) -> Option<UserEvent> {
         let tag = inject::decode_uri_component(parts.next()?);
         let title = inject::decode_uri_component(parts.next()?);
         let msg = inject::decode_uri_component(parts.next()?);
-        let icon = inject::decode_uri_component(parts.next()?);
+        // The icon is optional: it is posted separately (`notif_icon:`) once resolved.
+        let icon = inject::decode_uri_component(parts.next().unwrap_or(""));
         return Some(UserEvent::Notification {
             id: window_id,
             notif_id,
             tag,
             title,
             body: msg,
+            icon,
+        });
+    }
+    if let Some(rest) = body.strip_prefix("notif_icon:") {
+        let (notif_id, icon) = rest.split_once('|')?;
+        let icon = inject::decode_uri_component(icon);
+        if icon.is_empty() {
+            return None;
+        }
+        return Some(UserEvent::NotificationIcon {
+            id: window_id,
+            notif_id: notif_id.parse::<u64>().ok()?,
             icon,
         });
     }
@@ -352,7 +365,7 @@ pub fn browser_args(proxy: &Option<ParsedProxy>, max_js_heap_mb: u32) -> String 
     // (V8::LowMemoryNotification across main + Workers, Blink cache purge, and
     // PartitionAlloc MEM_DECOMMIT) while keeping WebSockets alive.
     let mut args = String::from(
-        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache,Translate,AutofillServerCommunication,OptimizationHints,MediaRouter,DialMediaRouteProvider,GlobalMediaControls,PrivacySandboxAdsAPIs,BrowsingTopics,AttributionReportingCrossAppWeb,InterestFeedContentSuggestions,HeavyAdIntervention,msEdgeCollections,msEdgeMiniMenu --autoplay-policy=no-user-gesture-required --process-per-site --disable-breakpad --disable-component-update --disable-domain-reliability --disable-metrics --disable-metrics-reporting --disable-sync --no-pings --disable-background-networking --disk-cache-size=134217728",
+        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache,Translate,AutofillServerCommunication,OptimizationHints,MediaRouter,DialMediaRouteProvider,GlobalMediaControls,PrivacySandboxAdsAPIs,BrowsingTopics,AttributionReportingCrossAppWeb,InterestFeedContentSuggestions,HeavyAdIntervention,IntensiveWakeUpThrottling,msEdgeCollections,msEdgeMiniMenu --autoplay-policy=no-user-gesture-required --process-per-site --disable-breakpad --disable-component-update --disable-domain-reliability --disable-metrics --disable-metrics-reporting --disable-sync --no-pings --disable-background-networking --disk-cache-size=134217728",
     );
     if max_js_heap_mb >= 512 {
         args.push_str(&format!(
@@ -951,6 +964,7 @@ mod tests {
         let args = browser_args(&None, 0);
         assert!(args.contains("msWebOOUI"));
         assert!(args.contains("msSmartScreenProtection"));
+        assert!(args.contains("IntensiveWakeUpThrottling"));
         assert!(args.contains("--autoplay-policy=no-user-gesture-required"));
         assert!(args.contains("--process-per-site"));
         assert!(!args.contains("--expose-gc"));
@@ -994,6 +1008,35 @@ mod tests {
             }
             _ => panic!("expected Notification event"),
         }
+
+        // Icon is posted separately, so `notif:` must parse with an empty or absent icon.
+        match parse_page_ipc(id, "notif:8|t%401|Alice|Hi|") {
+            Some(UserEvent::Notification {
+                notif_id,
+                title,
+                icon,
+                ..
+            }) => {
+                assert_eq!(notif_id, 8);
+                assert_eq!(title, "Alice");
+                assert!(icon.is_empty());
+            }
+            _ => panic!("expected Notification event with empty icon"),
+        }
+        assert!(matches!(
+            parse_page_ipc(id, "notif:9|t|Bob|Hey"),
+            Some(UserEvent::Notification { notif_id: 9, .. })
+        ));
+
+        match parse_page_ipc(id, "notif_icon:7|data%3Aimage%2Fwebp%3Bbase64%2CAA") {
+            Some(UserEvent::NotificationIcon { notif_id, icon, .. }) => {
+                assert_eq!(notif_id, 7);
+                assert_eq!(icon, "data:image/webp;base64,AA");
+            }
+            _ => panic!("expected NotificationIcon event"),
+        }
+        assert!(parse_page_ipc(id, "notif_icon:7|").is_none());
+        assert!(parse_page_ipc(id, "notif_icon:x|abc").is_none());
 
         match parse_page_ipc(id, "reply_result:7|0|Unsent%20draft%20in%20chat") {
             Some(UserEvent::ReplyResult {

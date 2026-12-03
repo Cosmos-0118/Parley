@@ -10,6 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::num::NonZeroIsize;
 use std::ptr::null_mut;
 use std::sync::Once;
+use std::time::{Duration, Instant};
 
 use tao::event_loop::EventLoopProxy;
 use tao::window::WindowId;
@@ -19,6 +20,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS, COREWEBVIEW2_COLOR,
     COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
 };
+use webview2_com::ProcessFailedEventHandler;
 use windows::core::Interface;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
@@ -44,12 +46,17 @@ use wry::{
 
 use crate::app::event::UserEvent;
 use crate::logging;
+use crate::platform::windows as win;
 use crate::ui::inject::{decode_uri_component, js_string};
 use crate::webview::env;
 
 pub const TIMER_AUTO_DISMISS: usize = 0x6001;
 pub const TIMER_SENT_CLOSE: usize = 0x6002;
 pub const TIMER_DEACTIVATE_CLOSE: usize = 0x6003;
+/// Safety net: reveal the popup if the renderer never reports its height.
+pub const TIMER_REVEAL_FALLBACK: usize = 0x6004;
+/// Safety net: recover when a freshly created toast renderer never says ready.
+pub const TIMER_READY_TIMEOUT: usize = 0x6005;
 
 const POPUP_WIDTH_LOGICAL: i32 = 364;
 const POPUP_MIN_HEIGHT_LOGICAL: i32 = 96;
@@ -60,6 +67,11 @@ const AUTO_DISMISS_MS: u32 = 7_500;
 const CALL_AUTO_DISMISS_MS: u32 = 30_000;
 const SENT_CLOSE_MS: u32 = 1_050;
 const DEACTIVATE_CLOSE_MS: u32 = 350;
+const REVEAL_FALLBACK_MS: u32 = 120;
+const READY_TIMEOUT_MS: u32 = 3_000;
+/// Circuit breaker: at most this many host rebuilds within `RECOVERY_WINDOW`.
+const MAX_HOST_RECOVERIES: usize = 3;
+const RECOVERY_WINDOW: Duration = Duration::from_secs(60);
 const MAX_VISIBLE_ITEMS: usize = 3;
 
 const DARK_BG_RGB: u32 = rgb(0x18, 0x22, 0x29);
@@ -267,6 +279,21 @@ impl ToastStore {
         self.items.clear();
     }
 
+    /// Fills in an avatar that resolved after the notification was shown.
+    /// Leaves count, status and ordering untouched; ignores unknown or
+    /// already-dismissed items and empty icons.
+    pub fn update_icon(&mut self, window_id: WindowId, notif_id: u64, icon: String) -> Option<u64> {
+        if icon.is_empty() {
+            return None;
+        }
+        let item = self
+            .items
+            .iter_mut()
+            .find(|item| item.window_id == window_id && item.notif_id == notif_id)?;
+        item.icon = icon;
+        Some(item.uid)
+    }
+
     pub fn mark_sending(&mut self, uid: u64) -> Option<ToastItem> {
         let item = self.items.iter_mut().find(|item| item.uid == uid)?;
         item.status = ReplyStatus::Sending;
@@ -305,6 +332,7 @@ impl ToastStore {
 }
 
 struct WindowState {
+    host_id: u64,
     dark: Cell<bool>,
     engaged: Cell<bool>,
     proxy: EventLoopProxy<UserEvent>,
@@ -325,6 +353,7 @@ impl HasWindowHandle for RawHwnd {
 }
 
 struct ToastHost {
+    id: u64,
     hwnd: HWND,
     webview: WebView,
     env_key: String,
@@ -333,10 +362,21 @@ struct ToastHost {
     logical_height: i32,
 }
 
+/// What is needed to rebuild the toast host after its renderer dies.
+#[derive(Clone)]
+struct HostContext {
+    environment: ICoreWebView2Environment,
+    env_key: String,
+    proxy: EventLoopProxy<UserEvent>,
+}
+
 /// Manages Parley's side notification pop-up lifecycle, timing, and theme sync.
 pub struct ToastManager {
     store: ToastStore,
     host: Option<ToastHost>,
+    next_host_id: u64,
+    context: Option<HostContext>,
+    recoveries: Vec<Instant>,
     dark: bool,
     hovering: bool,
     typing: bool,
@@ -347,6 +387,9 @@ impl ToastManager {
         Self {
             store: ToastStore::default(),
             host: None,
+            next_host_id: 0,
+            context: None,
+            recoveries: Vec::new(),
             dark: initial_dark,
             hovering: false,
             typing: false,
@@ -358,12 +401,29 @@ impl ToastManager {
             return;
         }
         self.dark = dark;
-        if let Some(host) = &self.host {
-            apply_host_theme(host, dark);
-            if host.ready && !self.store.is_empty() {
-                self.push_state_to_ui();
+        let ready = match &self.host {
+            Some(host) => {
+                apply_host_theme(host, dark);
+                host.ready
             }
+            None => false,
+        };
+        if ready && !self.store.is_empty() {
+            self.push_state_to_ui();
         }
+    }
+
+    fn host_visible(&self) -> bool {
+        self.host.as_ref().is_some_and(|h| h.visible)
+    }
+
+    fn is_current_host(&self, host_id: u64) -> bool {
+        self.host.as_ref().is_some_and(|h| h.id == host_id)
+    }
+
+    fn alloc_host_id(&mut self) -> u64 {
+        self.next_host_id = self.next_host_id.wrapping_add(1).max(1);
+        self.next_host_id
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -382,6 +442,14 @@ impl ToastManager {
         body: String,
         icon: String,
     ) {
+        // A deactivation close left over from an earlier interaction must not
+        // kill a freshly arrived notification.
+        self.cancel_timer(TIMER_DEACTIVATE_CLOSE);
+        if !self.host_visible() {
+            // Nothing is on screen, so any hover/typing state is stale.
+            self.hovering = false;
+            self.typing = false;
+        }
         let preserve_active = self.typing || self.store.active_is_sending();
         self.store.push(
             window_id,
@@ -396,9 +464,19 @@ impl ToastManager {
             preserve_active,
         );
 
+        self.context = Some(HostContext {
+            environment: environment.clone(),
+            env_key: env_key.to_string(),
+            proxy: proxy.clone(),
+        });
+
         if self.host.is_none() {
-            match create_host(environment, env_key, self.dark, proxy) {
-                Ok(host) => self.host = Some(host),
+            let host_id = self.alloc_host_id();
+            match create_host(host_id, environment, env_key, self.dark, proxy) {
+                Ok(host) => {
+                    self.host = Some(host);
+                    self.set_timer(TIMER_READY_TIMEOUT, READY_TIMEOUT_MS);
+                }
                 Err(err) => {
                     logging::log(&format!("toast host creation failed: {err}"));
                     self.store.dismiss_all();
@@ -407,34 +485,123 @@ impl ToastManager {
             }
         }
 
-        if let Some(host) = &self.host {
-            if host.ready {
-                let _ = host
-                    .webview
-                    .set_memory_usage_level(MemoryUsageLevel::Normal);
-                unsafe {
-                    let _ = host.webview.controller().SetIsVisible(true);
-                }
-                self.push_state_to_ui();
-                if host.visible {
-                    self.reveal_no_activate();
-                }
-                self.arm_auto_dismiss();
-            }
-        }
+        self.deliver();
     }
 
-    pub fn on_ready(&mut self) {
+    pub fn on_ready(&mut self, host_id: u64) {
+        if !self.is_current_host(host_id) {
+            return;
+        }
+        self.cancel_timer(TIMER_READY_TIMEOUT);
         if let Some(host) = &mut self.host {
             host.ready = true;
         }
         if !self.store.is_empty() {
-            self.push_state_to_ui();
-            self.arm_auto_dismiss();
+            self.deliver();
         }
     }
 
-    pub fn on_resize(&mut self, logical_height: u32) {
+    /// Pushes the queue to a ready renderer and makes sure it ends up on screen:
+    /// normally via the renderer's `toast:resize`, otherwise via a short fallback timer.
+    fn deliver(&mut self) {
+        if !self.host.as_ref().is_some_and(|h| h.ready) {
+            return;
+        }
+        if let Some(host) = &self.host {
+            let _ = host
+                .webview
+                .set_memory_usage_level(MemoryUsageLevel::Normal);
+            unsafe {
+                let _ = host.webview.controller().SetIsVisible(true);
+            }
+        }
+        if !self.push_state_to_ui() {
+            return;
+        }
+        if self.host_visible() {
+            self.reveal_no_activate();
+        } else {
+            self.set_timer(TIMER_REVEAL_FALLBACK, REVEAL_FALLBACK_MS);
+        }
+        self.arm_auto_dismiss();
+    }
+
+    /// Updates an avatar that resolved after the toast appeared, in place:
+    /// no dismiss timers re-armed, no reveal, no focus change.
+    pub fn update_icon(&mut self, window_id: WindowId, notif_id: u64, icon: String) {
+        let Some(uid) = self.store.update_icon(window_id, notif_id, icon.clone()) else {
+            return;
+        };
+        let Some(host) = &self.host else {
+            return;
+        };
+        if !host.ready {
+            return;
+        }
+        let script = format!(
+            "window.__parleyToastIcon && window.__parleyToastIcon({uid},{});",
+            js_string(&icon)
+        );
+        if let Err(err) = host.webview.evaluate_script(&script) {
+            logging::log(&format!("toast icon update failed: {err}"));
+        }
+    }
+
+    pub fn on_process_failed(&mut self, host_id: u64) {
+        if !self.is_current_host(host_id) {
+            return;
+        }
+        logging::log("toast renderer process failed");
+        self.recover_host();
+    }
+
+    /// Destroys the (possibly dead) host while keeping queued notifications, then
+    /// rebuilds it once. A circuit breaker bounds rebuilds so a persistently
+    /// failing renderer can never spin; beyond it the queue is dropped and the
+    /// next notification starts clean.
+    fn recover_host(&mut self) {
+        let had_items = !self.store.is_empty();
+        self.teardown_host();
+        if !had_items {
+            return;
+        }
+        let now = Instant::now();
+        self.recoveries
+            .retain(|t| now.duration_since(*t) < RECOVERY_WINDOW);
+        if self.recoveries.len() >= MAX_HOST_RECOVERIES {
+            logging::log("toast recovery limit reached; dropping queued notifications");
+            self.store.dismiss_all();
+            return;
+        }
+        self.recoveries.push(now);
+        let Some(ctx) = self.context.clone() else {
+            self.store.dismiss_all();
+            return;
+        };
+        let host_id = self.alloc_host_id();
+        match create_host(
+            host_id,
+            &ctx.environment,
+            &ctx.env_key,
+            self.dark,
+            ctx.proxy,
+        ) {
+            Ok(host) => {
+                self.host = Some(host);
+                self.set_timer(TIMER_READY_TIMEOUT, READY_TIMEOUT_MS);
+                logging::log("toast renderer recreated");
+            }
+            Err(err) => {
+                logging::log(&format!("toast host recreation failed: {err}"));
+                self.store.dismiss_all();
+            }
+        }
+    }
+
+    pub fn on_resize(&mut self, host_id: u64, logical_height: u32) {
+        if !self.is_current_host(host_id) {
+            return;
+        }
         let clamped =
             (logical_height as i32).clamp(POPUP_MIN_HEIGHT_LOGICAL, POPUP_MAX_HEIGHT_LOGICAL);
         if let Some(host) = &mut self.host {
@@ -465,7 +632,10 @@ impl ToastManager {
         }
     }
 
-    pub fn on_deactivated(&mut self) {
+    pub fn on_deactivated(&mut self, host_id: u64) {
+        if !self.is_current_host(host_id) || !self.host_visible() {
+            return;
+        }
         if self.store.is_empty()
             || self.typing
             || self.store.active_is_sending()
@@ -547,13 +717,30 @@ impl ToastManager {
         }
     }
 
-    pub fn on_timer(&mut self, timer_id: usize) {
+    pub fn on_timer(&mut self, host_id: u64, timer_id: usize) {
+        if !self.is_current_host(host_id) {
+            return;
+        }
         match timer_id {
             TIMER_AUTO_DISMISS | TIMER_DEACTIVATE_CLOSE
                 if !self.hovering && !self.typing && !self.store.active_is_sending() =>
             {
                 self.store.dismiss_all();
                 self.hide();
+            }
+            TIMER_REVEAL_FALLBACK => {
+                if !self.store.is_empty()
+                    && self.host.as_ref().is_some_and(|h| h.ready && !h.visible)
+                {
+                    logging::log("toast reveal fallback triggered");
+                    self.reveal_no_activate();
+                }
+            }
+            TIMER_READY_TIMEOUT => {
+                if self.host.as_ref().is_some_and(|h| !h.ready) {
+                    logging::log("toast renderer never became ready");
+                    self.recover_host();
+                }
             }
             TIMER_SENT_CLOSE => {
                 self.store.remove_sent_items();
@@ -576,6 +763,12 @@ impl ToastManager {
 
     pub fn shutdown(&mut self) {
         self.store.dismiss_all();
+        self.context = None;
+        self.teardown_host();
+    }
+
+    /// Destroys the host window and its WebView without touching the queue.
+    fn teardown_host(&mut self) {
         self.hovering = false;
         self.typing = false;
         if let Some(host) = self.host.take() {
@@ -583,6 +776,8 @@ impl ToastManager {
                 KillTimer(host.hwnd, TIMER_AUTO_DISMISS);
                 KillTimer(host.hwnd, TIMER_SENT_CLOSE);
                 KillTimer(host.hwnd, TIMER_DEACTIVATE_CLOSE);
+                KillTimer(host.hwnd, TIMER_REVEAL_FALLBACK);
+                KillTimer(host.hwnd, TIMER_READY_TIMEOUT);
                 if let Some(state) = window_state(host.hwnd) {
                     state.controller.borrow_mut().take();
                 }
@@ -601,11 +796,17 @@ impl ToastManager {
         self.cancel_timer(TIMER_AUTO_DISMISS);
         self.cancel_timer(TIMER_SENT_CLOSE);
         self.cancel_timer(TIMER_DEACTIVATE_CLOSE);
+        self.cancel_timer(TIMER_REVEAL_FALLBACK);
+        let mut broken = false;
         if let Some(host) = &mut self.host {
             host.visible = false;
-            let _ = host
+            if let Err(err) = host
                 .webview
-                .evaluate_script("window.__parleyToastReset && window.__parleyToastReset();");
+                .evaluate_script("window.__parleyToastReset && window.__parleyToastReset();")
+            {
+                logging::log(&format!("toast reset failed: {err}"));
+                broken = true;
+            }
             unsafe {
                 if let Some(state) = window_state(host.hwnd) {
                     state.engaged.set(false);
@@ -615,9 +816,14 @@ impl ToastManager {
             }
             let _ = host.webview.set_memory_usage_level(MemoryUsageLevel::Low);
         }
+        if broken {
+            // The renderer is unreachable; the next notification recreates it.
+            self.teardown_host();
+        }
     }
 
     fn reveal_no_activate(&mut self) {
+        self.cancel_timer(TIMER_REVEAL_FALLBACK);
         let Some(host) = &mut self.host else {
             return;
         };
@@ -670,12 +876,13 @@ impl ToastManager {
         }
     }
 
-    fn push_state_to_ui(&self) {
+    /// Returns false when the renderer was unreachable and had to be recovered.
+    fn push_state_to_ui(&mut self) -> bool {
         let Some(host) = &self.host else {
-            return;
+            return true;
         };
         if !host.ready {
-            return;
+            return true;
         }
         let payload = serialize_state(
             self.store.items(),
@@ -685,7 +892,14 @@ impl ToastManager {
         );
         let script =
             format!("window.__parleyToastRender && window.__parleyToastRender({payload});");
-        let _ = host.webview.evaluate_script(&script);
+        match host.webview.evaluate_script(&script) {
+            Ok(()) => true,
+            Err(err) => {
+                logging::log(&format!("toast render failed: {err}"));
+                self.recover_host();
+                false
+            }
+        }
     }
 }
 
@@ -738,13 +952,16 @@ fn serialize_state(items: &[ToastItem], dark: bool, timeout_ms: u32, countdown: 
 
 pub fn parse_toast_ipc(body: &str) -> Option<UserEvent> {
     if body == "toast:ready" {
-        return Some(UserEvent::ToastReady);
+        return Some(UserEvent::ToastReady(0));
     }
     if body == "toast:dismiss_all" {
         return Some(UserEvent::ToastDismissAll);
     }
     if let Some(rest) = body.strip_prefix("toast:resize|") {
-        return rest.parse::<u32>().ok().map(UserEvent::ToastResize);
+        return rest
+            .parse::<u32>()
+            .ok()
+            .map(|height| UserEvent::ToastResize { host_id: 0, height });
     }
     if let Some(rest) = body.strip_prefix("toast:open|") {
         return rest.parse::<u64>().ok().map(UserEvent::ToastOpen);
@@ -783,6 +1000,7 @@ pub fn parse_toast_ipc(body: &str) -> Option<UserEvent> {
 }
 
 fn create_host(
+    host_id: u64,
     environment: &ICoreWebView2Environment,
     env_key: &str,
     dark: bool,
@@ -793,6 +1011,7 @@ fn create_host(
     let title = wide("Parley Notification");
 
     let state = Box::into_raw(Box::new(WindowState {
+        host_id,
         dark: Cell::new(dark),
         engaged: Cell::new(false),
         proxy: proxy.clone(),
@@ -844,6 +1063,7 @@ fn create_host(
     } else {
         (0xFF, 0xFF, 0xFF, 0xFF)
     };
+    let failed_proxy = proxy.clone();
     let ipc_proxy = proxy;
     let raw = RawHwnd(hwnd);
     let webview = WebViewBuilder::new()
@@ -861,6 +1081,13 @@ fn create_host(
         .with_navigation_handler(|url| url == "about:blank" || url.starts_with("data:"))
         .with_ipc_handler(move |request| {
             if let Some(ev) = parse_toast_ipc(request.body()) {
+                let ev = match ev {
+                    UserEvent::ToastReady(_) => UserEvent::ToastReady(host_id),
+                    UserEvent::ToastResize { height, .. } => {
+                        UserEvent::ToastResize { host_id, height }
+                    }
+                    other => other,
+                };
                 let _ = ipc_proxy.send_event(ev);
             }
         })
@@ -871,7 +1098,7 @@ fn create_host(
             format!("toast webview: {err}")
         })?;
 
-    configure_toast_webview(&webview, dark);
+    configure_toast_webview(&webview, host_id, dark, failed_proxy);
     unsafe {
         if let Some(st) = window_state(hwnd) {
             *st.controller.borrow_mut() = Some(webview.controller().clone());
@@ -879,6 +1106,7 @@ fn create_host(
     }
 
     Ok(ToastHost {
+        id: host_id,
         hwnd,
         webview,
         env_key: env_key.to_string(),
@@ -888,10 +1116,36 @@ fn create_host(
     })
 }
 
-fn configure_toast_webview(webview: &WebView, dark: bool) {
+fn configure_toast_webview(
+    webview: &WebView,
+    host_id: u64,
+    dark: bool,
+    proxy: EventLoopProxy<UserEvent>,
+) {
     let core = webview.webview();
     let controller = webview.controller();
     unsafe {
+        // A dead or hung toast renderer would otherwise silently swallow every
+        // future notification; surface it so the host can be rebuilt.
+        let handler = ProcessFailedEventHandler::create(Box::new(move |_sender, args| {
+            let relevant = match args {
+                Some(args) => {
+                    let mut kind = Default::default();
+                    // Browser/renderer exit or hang; GPU/utility failures self-heal.
+                    args.ProcessFailedKind(&mut kind)
+                        .map(|_| matches!(kind.0, 0..=3))
+                        .unwrap_or(true)
+                }
+                None => true,
+            };
+            if relevant && !win::is_shutting_down() {
+                let _ = proxy.send_event(UserEvent::ToastProcessFailed(host_id));
+            }
+            Ok(())
+        }));
+        let mut token = 0i64;
+        let _ = core.add_ProcessFailed(&handler, &mut token);
+
         if let Ok(settings) = core.Settings() {
             let _ = settings.SetIsStatusBarEnabled(false);
             let _ = settings.SetAreDefaultScriptDialogsEnabled(false);
@@ -1074,7 +1328,9 @@ unsafe extern "system" fn toast_wnd_proc(
                     let active_flag = (wparam & 0xFFFF) as u32;
                     if active_flag == WA_INACTIVE {
                         if state.engaged.replace(false) {
-                            let _ = state.proxy.send_event(UserEvent::ToastDeactivated);
+                            let _ = state
+                                .proxy
+                                .send_event(UserEvent::ToastDeactivated(state.host_id));
                         }
                     } else {
                         state.engaged.set(true);
@@ -1125,7 +1381,10 @@ unsafe extern "system" fn toast_wnd_proc(
             WM_TIMER => {
                 KillTimer(hwnd, wparam);
                 if let Some(state) = window_state(hwnd) {
-                    let _ = state.proxy.send_event(UserEvent::ToastTimer(wparam));
+                    let _ = state.proxy.send_event(UserEvent::ToastTimer {
+                        host_id: state.host_id,
+                        timer_id: wparam,
+                    });
                 }
                 return 0;
             }
@@ -1671,6 +1930,7 @@ const TOAST_HTML: &str = r##"<!DOCTYPE html>
   var hovering = false;
   var inputFocused = false;
   var lastHeight = 0;
+  var resizeRafId = 0;
 
   var PALETTE = ["#008069", "#128c7e", "#1d6fa5", "#5a54a4", "#9b4f96", "#b85d3b", "#2d7d6f"];
 
@@ -1678,8 +1938,28 @@ const TOAST_HTML: &str = r##"<!DOCTYPE html>
     try { if (window.ipc) window.ipc.postMessage(msg); } catch (e) {}
   }
 
+  // Replaces unpaired UTF-16 surrogates (e.g. a truncated emoji) so
+  // encodeURIComponent never throws URIError and blanks the whole field.
+  function wellFormed(s) {
+    var out = "";
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charCodeAt(i);
+      if (c >= 0xD800 && c <= 0xDBFF) {
+        var n = s.charCodeAt(i + 1);
+        if (n >= 0xDC00 && n <= 0xDFFF) { out += s.charAt(i) + s.charAt(i + 1); i++; }
+        else out += "�";
+      } else if (c >= 0xDC00 && c <= 0xDFFF) out += "�";
+      else out += s.charAt(i);
+    }
+    return out;
+  }
+
   function enc(v) {
-    try { return encodeURIComponent(String(v == null ? "" : v)); } catch (e) { return ""; }
+    var s = String(v == null ? "" : v);
+    try { return encodeURIComponent(s); }
+    catch (e) {
+      try { return encodeURIComponent(wellFormed(s)); } catch (e2) { return ""; }
+    }
   }
 
   function hashColor(name) {
@@ -1696,6 +1976,12 @@ const TOAST_HTML: &str = r##"<!DOCTYPE html>
     return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
   }
 
+  function tagAvatar(el, item, compact) {
+    el.setAttribute("data-avatar-uid", String(item.uid));
+    el.setAttribute("data-compact", compact ? "1" : "0");
+    return el;
+  }
+
   function createAvatar(item, compact) {
     var clsImg = compact ? "q-avatar-img" : "avatar-img";
     var clsFb = compact ? "q-avatar-fallback" : "avatar-fallback";
@@ -1709,15 +1995,15 @@ const TOAST_HTML: &str = r##"<!DOCTYPE html>
         fb.className = clsFb;
         fb.style.background = hashColor(item.title);
         fb.textContent = initials(item.title);
-        img.replaceWith(fb);
+        img.replaceWith(tagAvatar(fb, item, compact));
       };
-      return img;
+      return tagAvatar(img, item, compact);
     }
     var fb = document.createElement("div");
     fb.className = clsFb;
     fb.style.background = hashColor(item.title);
     fb.textContent = initials(item.title);
-    return fb;
+    return tagAvatar(fb, item, compact);
   }
 
   function setBodyText(el, body) {
@@ -1754,13 +2040,25 @@ const TOAST_HTML: &str = r##"<!DOCTYPE html>
     progressBar.style.transform = "scaleX(0)";
   }
 
-  function reportHeight() {
+  function cancelResizeRaf() {
+    if (resizeRafId) {
+      try { cancelAnimationFrame(resizeRafId); } catch (e) {}
+      resizeRafId = 0;
+    }
+  }
+
+  // `force` posts the measured height even when unchanged: Rust only reveals the
+  // hidden popup from this message, so a deduplicated (skipped) post after a
+  // hide/show cycle would leave the toast invisible.
+  function reportHeight(force) {
+    cancelResizeRaf();
     var h = Math.ceil(shell.getBoundingClientRect().height);
-    if (h > 0 && h !== lastHeight) {
+    if (h > 0 && (force || h !== lastHeight)) {
       lastHeight = h;
       post("toast:resize|" + h);
     }
-    requestAnimationFrame(function () {
+    resizeRafId = requestAnimationFrame(function () {
+      resizeRafId = 0;
       var h2 = Math.ceil(shell.getBoundingClientRect().height);
       if (h2 > 0 && h2 !== lastHeight) {
         lastHeight = h2;
@@ -2030,7 +2328,7 @@ const TOAST_HTML: &str = r##"<!DOCTYPE html>
     }
 
     startProgress(state.countdown && !hovering && !inputFocused, state.timeoutMs || 7500);
-    reportHeight();
+    reportHeight(true);
   }
 
   closeBtn.addEventListener("click", function (ev) {
@@ -2071,8 +2369,30 @@ const TOAST_HTML: &str = r##"<!DOCTYPE html>
     render();
   };
 
+  // Swaps an avatar in place once its image resolves; no re-render, so the
+  // countdown, reply draft and focus are untouched.
+  window.__parleyToastIcon = function (uid, icon) {
+    var items = state.items || [];
+    var item = null;
+    for (var i = 0; i < items.length; i++) {
+      if (items[i].uid === uid) { item = items[i]; break; }
+    }
+    if (!item || !icon) return;
+    item.icon = icon;
+    var nodes = document.querySelectorAll('[data-avatar-uid="' + uid + '"]');
+    for (var n = 0; n < nodes.length; n++) {
+      var compact = nodes[n].getAttribute("data-compact") === "1";
+      nodes[n].replaceWith(createAvatar(item, compact));
+    }
+  };
+
   window.__parleyToastReset = function () {
+    cancelResizeRaf();
+    primaryEl.textContent = "";
+    queueEl.textContent = "";
+    queueEl.style.display = "none";
     lastHeight = 0;
+    activeUid = null;
     hovering = false;
     inputFocused = false;
     pendingFocusUid = null;
@@ -2092,6 +2412,71 @@ mod tests {
 
     fn fake_window_id(n: u64) -> WindowId {
         unsafe { std::mem::transmute::<u64, WindowId>(n) }
+    }
+
+    fn push_simple(store: &mut ToastStore, w: WindowId, notif_id: u64, tag: &str) -> u64 {
+        store.push(
+            w,
+            "personal".into(),
+            "Personal".into(),
+            false,
+            notif_id,
+            tag.into(),
+            "Alice".into(),
+            "Hey".into(),
+            "".into(),
+            false,
+        )
+    }
+
+    #[test]
+    fn update_icon_changes_only_the_matching_active_item() {
+        let mut store = ToastStore::default();
+        let w = fake_window_id(1);
+        let uid = push_simple(&mut store, w, 10, "a");
+        push_simple(&mut store, w, 10, "a");
+        let other = push_simple(&mut store, w, 11, "b");
+
+        assert_eq!(
+            store.update_icon(w, 10, "data:image/png;base64,AA".into()),
+            Some(uid)
+        );
+        let item = store.get(uid).unwrap();
+        assert_eq!(item.icon, "data:image/png;base64,AA");
+        assert_eq!(item.count, 2, "count must not reset");
+        assert_eq!(item.status, ReplyStatus::Idle);
+        assert!(store.get(other).unwrap().icon.is_empty());
+
+        // Different window or unknown notification id: ignored.
+        assert!(store
+            .update_icon(fake_window_id(2), 10, "x".into())
+            .is_none());
+        assert!(store.update_icon(w, 99, "x".into()).is_none());
+        // Empty icons never clear an existing avatar.
+        assert!(store.update_icon(w, 10, String::new()).is_none());
+        assert_eq!(store.get(uid).unwrap().icon, "data:image/png;base64,AA");
+
+        // Already-dismissed item: ignored.
+        store.dismiss(uid);
+        assert!(store.update_icon(w, 10, "data:late".into()).is_none());
+    }
+
+    #[test]
+    fn toast_html_cancels_stale_raf_and_clears_dom_on_reset() {
+        assert!(TOAST_HTML.contains("cancelAnimationFrame(resizeRafId)"));
+        assert!(TOAST_HTML.contains("function reportHeight(force)"));
+        assert!(TOAST_HTML.contains("reportHeight(true);"));
+        let reset = TOAST_HTML
+            .split("window.__parleyToastReset = function")
+            .nth(1)
+            .expect("reset handler");
+        assert!(reset.contains("cancelResizeRaf();"));
+        assert!(reset.contains("primaryEl.textContent = \"\";"));
+        assert!(reset.contains("queueEl.textContent = \"\";"));
+        assert!(reset.contains("queueEl.style.display = \"none\";"));
+        assert!(reset.contains("lastHeight = 0;"));
+        assert!(TOAST_HTML.contains("window.__parleyToastIcon"));
+        assert!(TOAST_HTML.contains("function wellFormed(s)"));
     }
 
     #[test]
@@ -2212,11 +2597,11 @@ mod tests {
     fn parses_toast_ipc_messages() {
         assert!(matches!(
             parse_toast_ipc("toast:ready"),
-            Some(UserEvent::ToastReady)
+            Some(UserEvent::ToastReady(_))
         ));
         assert!(matches!(
             parse_toast_ipc("toast:resize|148"),
-            Some(UserEvent::ToastResize(148))
+            Some(UserEvent::ToastResize { height: 148, .. })
         ));
         assert!(matches!(
             parse_toast_ipc("toast:open|7"),
