@@ -4,6 +4,18 @@ All notable changes to Parley are recorded here. The format follows [Keep a Chan
 
 ## Unreleased
 
+## v0.3.1
+
+### Fixes
+
+- **Reliable toast reveal:** Fixed a `requestAnimationFrame`/cached-height race that could leave subsequent same-height notifications invisible after hide, cleared stale toast DOM on reset, and added a reveal fallback timer (`a8bc3b4`).
+- **Toast renderer recovery:** Added `ProcessFailed` handling, `evaluate_script` error recovery, a readiness watchdog, and per-host generation guards so a dead or hung toast renderer rebuilds automatically without dropping queued notifications (`a8bc3b4`).
+- **Non-blocking notification delivery:** Decoupled notification IPC from avatar fetching so messages appear immediately even while minimized or hidden in the tray, updating avatars asynchronously in place and sanitizing unpaired UTF-16 surrogates (`a8bc3b4`).
+- **Native & Service Worker notifications:** Forwarded WebView2 `NotificationReceived` events to Parley's toast pop-up instead of dropping them, pre-granted profile notification permission for WhatsApp Web, and aligned `navigator.permissions.query` (`a8bc3b4`).
+- **Deactivation & background throttling:** Cancelled stale deactivation-close timers when new notifications arrive and disabled Chromium's `IntensiveWakeUpThrottling` to prevent 60-second timer stalls during long idle sleep (`a8bc3b4`).
+
+**Full Changelog**: https://github.com/Cosmos-0118/Parley/compare/v0.3.0...v0.3.1
+
 ## v0.3.0
 
 ### Features
