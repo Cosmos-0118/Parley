@@ -136,6 +136,9 @@ fn start(lock: windows::InstanceLock) -> Result<(), String> {
                     logging::log(&format!("tray icon failed: {err}"));
                 }
             },
+            // Callbacks queued before shutdown must not touch a closed controller
+            // (0x8007139F) or recreate the toast host.
+            Event::UserEvent(_) if windows::is_shutting_down() => {}
             Event::UserEvent(user) => match user {
                 UserEvent::OpenAccount(idx) => {
                     ensure_account_open(
@@ -203,10 +206,16 @@ fn start(lock: windows::InstanceLock) -> Result<(), String> {
                 UserEvent::Probe {
                     id,
                     generation,
+                    token,
                     calling,
                 } => {
                     if let Some(session) = find_window(&mut sessions, id) {
-                        session::apply_probe(session, calling, generation, &config);
+                        session::apply_probe(session, calling, generation, token, &config);
+                    }
+                }
+                UserEvent::CallActionDone { id, notif_id } => {
+                    if let Some(session) = find_window(&mut sessions, id) {
+                        session::on_call_action_done(session, notif_id);
                     }
                 }
                 UserEvent::AudioChanged { id, playing } => {

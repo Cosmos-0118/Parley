@@ -16,7 +16,13 @@ pub(crate) enum UserEvent {
     Probe {
         id: WindowId,
         generation: u64,
+        token: u64,
         calling: bool,
+    },
+    /// The page finished pressing (or gave up on) an Accept/Decline button.
+    CallActionDone {
+        id: WindowId,
+        notif_id: u64,
     },
     AudioChanged {
         id: WindowId,

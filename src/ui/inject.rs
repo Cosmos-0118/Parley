@@ -59,15 +59,16 @@ const META_AI_IDENTITY_SEL: &str = concat!(
     r#"[data-icon*="imagine" i],img[alt*="Meta" i],img[src*="meta" i]"#,
 );
 
+// Explicit Meta AI identity only. Broad/dynamic matchers (canvas, gradients, SVG
+// fills, generic images, bare "Meta") made every `:has()` in the nav rail
+// expensive to invalidate and falsely matched floating call UI and drawers.
 const META_AI_SEL: &str = concat!(
-    r#"[aria-label*="Meta AI" i],[aria-label*="Meta" i],[aria-label="AI" i],[aria-label*=" AI" i],"#,
-    r#"[title*="Meta AI" i],[title*="Meta" i],"#,
+    r#"[aria-label*="Meta AI" i],[aria-label="AI" i],[title*="Meta AI" i],"#,
     r#"[data-testid*="meta-ai" i],[data-testid*="meta_ai" i],[data-testid*="ai-tab" i],"#,
-    r#"[data-icon="meta-ai"],[data-icon="meta-ai-ring"],[data-icon*="meta" i],"#,
-    r#"[data-icon*="wds-ic-ai" i],[data-icon*="ai-ring" i],[data-icon*="ai-studio" i],"#,
-    r#"[data-icon*="imagine" i],img[alt*="Meta" i],img[src*="meta" i],"#,
-    r#"img[src*="static.whatsapp.net"],canvas,linearGradient,radialGradient,"#,
-    r##"[fill*="url(#"],svg [fill^="#"],[style*="gradient" i]"##,
+    r#"[data-icon="meta-ai"],[data-icon="meta-ai-ring"],"#,
+    r#"[data-icon*="meta-ai" i],[data-icon*="meta_ai" i],[data-icon*="wds-ic-ai" i],"#,
+    r#"[data-icon*="ai-ring" i],[data-icon*="ai-studio" i],[data-icon*="imagine" i],"#,
+    r#"img[alt*="Meta AI" i]"#,
 );
 
 const META_AI_GLOBAL_SEL: &str = concat!(
@@ -490,12 +491,16 @@ pub fn initialization_script(config: &crate::config::Config) -> String {
         el.click();
       }} catch (e) {{}}
     }}
+    // Tells Rust the action finished (pressed or gave up) so a headless
+    // decline can re-sleep exactly then instead of racing this poll.
+    function done() {{ postIpc("call_action_done:" + id); }}
     var deadline = Date.now() + 2500;
     (function attempt() {{
       var btn = findButton();
-      if (btn) {{ press(btn); return; }}
+      if (btn) {{ press(btn); done(); return; }}
       if (Date.now() < deadline) {{ setTimeout(attempt, 150); return; }}
       if (accept && window.__parleyOpenNotif) window.__parleyOpenNotif(id, title);
+      done();
     }})();
   }};
 
@@ -688,14 +693,35 @@ pub const CALL_PROBE: &str = r#"(() => {
   try {
     var media = document.querySelectorAll("audio, video");
     for (var i = 0; i < media.length; i++) {
-      if (media[i].srcObject) return true;
+      var stream = media[i].srcObject;
+      if (
+        stream &&
+        !media[i].ended &&
+        (!stream.getTracks ||
+          stream.getTracks().some(function (t) { return t.readyState === "live"; }))
+      ) {
+        return true;
+      }
     }
     var icons = document.querySelectorAll("[data-icon]");
     for (var j = 0; j < icons.length; j++) {
       var name = icons[j].getAttribute("data-icon") || "";
-      if (name === "call-end" || name === "end-call-refreshed" || name === "video-call-end") {
+      if (
+        name === "call-end" ||
+        name === "end-call-refreshed" ||
+        name === "video-call-end" ||
+        name === "wds-ic-call-end" ||
+        name === "wds-ic-end-call"
+      ) {
         return true;
       }
+    }
+    if (
+      document.querySelector(
+        '[aria-label*="End call" i],[aria-label*="Leave call" i],[aria-label*="Hang up" i]'
+      )
+    ) {
+      return true;
     }
     return false;
   } catch (e) {
@@ -803,13 +829,13 @@ fn build_css(config: &crate::config::Config) -> String {
     if hide_meta_ai {
         // Also remove the horizontal separator right above Meta AI and any
         // standalone Meta AI button/ring outside the rail.
+        // Only `hr`/separator subjects carry a `:has()` sibling walk; a generic
+        // `div:has(+ ...)` would be re-evaluated for every div in the header.
         css.push_str(&format!(
             "{NAV_RAIL} hr:has(+ * :is({META_AI_SEL})),\
              {NAV_RAIL} [role=\"separator\"]:has(+ * :is({META_AI_SEL})),\
-             {NAV_RAIL} div:not(:has(button,[role=\"button\"],[data-icon],svg,img,canvas)):has(+ * :is({META_AI_SEL})),\
              {NAV_RAIL} hr:has(+ :is({META_AI_SEL})),\
              {NAV_RAIL} [role=\"separator\"]:has(+ :is({META_AI_SEL})),\
-             {NAV_RAIL} div:not(:has(button,[role=\"button\"],[data-icon],svg,img,canvas)):has(+ :is({META_AI_SEL})),\
              {META_AI_GLOBAL_SEL}{{display:none !important;}}"
         ));
     }
@@ -960,6 +986,72 @@ mod tests {
         let script = initialization_script(&cfg);
         assert!(script.contains("opacity:0.06"));
         assert!(!script.contains("filter:blur"));
+    }
+
+    #[test]
+    fn meta_ai_selector_has_no_dynamic_or_broad_matchers() {
+        for banned in [
+            "static.whatsapp.net",
+            "canvas",
+            "linearGradient",
+            "radialGradient",
+            "[fill",
+            "svg [",
+            "gradient",
+            "[aria-label*=\"Meta\" i]",
+            "[aria-label*=\" AI\" i]",
+        ] {
+            assert!(
+                !META_AI_SEL.contains(banned),
+                "META_AI_SEL must not contain {banned}"
+            );
+        }
+        for kept in [
+            "[aria-label*=\"Meta AI\" i]",
+            "[aria-label=\"AI\" i]",
+            "[data-icon=\"meta-ai-ring\"]",
+            "[data-icon*=\"imagine\" i]",
+            "img[alt*=\"Meta AI\" i]",
+        ] {
+            assert!(META_AI_SEL.contains(kept), "META_AI_SEL lost {kept}");
+        }
+    }
+
+    #[test]
+    fn hiding_meta_ai_avoids_per_div_sibling_walks_and_keeps_protection() {
+        let cfg = Config {
+            hide_ui: vec!["Meta AI".into()],
+            ..Config::default()
+        };
+        let css = build_css(&cfg);
+        assert!(css.contains("hr:has(+ "));
+        assert!(css.contains("meta-ai-ring"));
+        assert!(!css.contains("div:not(:has(button"));
+        assert!(!css.contains("canvas"));
+        assert!(!css.contains("linearGradient"));
+        // Remaining tabs stay protected from wrapper collapse.
+        assert!(css.contains("wds-ic-status"));
+        assert!(
+            css.contains("[data-icon=\\\"chats\\\"]") || css.contains("data-icon=\\\"chat\\\"")
+        );
+    }
+
+    #[test]
+    fn call_probe_requires_live_tracks_and_knows_modern_end_call_icons() {
+        assert!(CALL_PROBE.contains("!media[i].ended"));
+        assert!(CALL_PROBE.contains("readyState === \"live\""));
+        assert!(CALL_PROBE.contains("!stream.getTracks"));
+        assert!(CALL_PROBE.contains("wds-ic-call-end"));
+        assert!(CALL_PROBE.contains("wds-ic-end-call"));
+        assert!(CALL_PROBE.contains("End call"));
+        assert!(CALL_PROBE.contains("Leave call"));
+        assert!(CALL_PROBE.contains("Hang up"));
+    }
+
+    #[test]
+    fn call_action_reports_completion() {
+        let script = initialization_script(&Config::default());
+        assert!(script.contains("\"call_action_done:\" + id"));
     }
 
     #[test]

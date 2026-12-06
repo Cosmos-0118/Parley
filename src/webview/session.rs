@@ -31,14 +31,41 @@ pub const TIMER_CRASH_RECOVER: usize = titlebar::TIMER_ID_BASE + 3;
 pub const TIMER_RESUME_NUDGE: usize = titlebar::TIMER_ID_BASE + 4;
 pub const TIMER_REPLY_SLEEP: usize = titlebar::TIMER_ID_BASE + 5;
 pub const TIMER_REPLY_TIMEOUT: usize = titlebar::TIMER_ID_BASE + 6;
+pub const TIMER_LOW_MEMORY: usize = titlebar::TIMER_ID_BASE + 7;
+pub const TIMER_MEMORY_RELAX: usize = titlebar::TIMER_ID_BASE + 8;
+pub const TIMER_PROBE_TIMEOUT: usize = titlebar::TIMER_ID_BASE + 9;
+pub const TIMER_AUDIO_SUSTAINED: usize = titlebar::TIMER_ID_BASE + 10;
 
 const CALL_REPROBE_MS: u32 = 15_000;
 const CRASH_DEBOUNCE_MS: u32 = 500;
 const RESUME_SETTLE_MS: u32 = 1_500;
 const REPLY_SLEEP_MS: u32 = 650;
 const REPLY_TIMEOUT_MS: u32 = 5_000;
+/// Hidden sessions wait this long before the first low-memory pulse so brief
+/// hide/show cycles never touch V8/Blink caches.
+const LOW_MEMORY_DELAY_MS: u32 = 45_000;
+/// How long the renderer is held at `MemoryUsageLevel::Low` per pulse.
+const MEMORY_RELAX_MS: u32 = 3_000;
+/// Minimum gap between pulses so repeated sleep/wake or audio events never
+/// thrash `LowMemoryNotification` GC / JIT eviction.
+const MEMORY_PULSE_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+/// Upper bound on a renderer liveness probe; a hung renderer never calls back.
+const PROBE_TIMEOUT_MS: u32 = 2_000;
+/// Notification chimes last well under this; only longer audio counts as media.
+const AUDIO_SUSTAINED_MS: u32 = 3_500;
 const CRASH_WINDOW: Duration = Duration::from_secs(60);
 const MAX_CRASH_RELOADS: usize = 3;
+
+/// Why a call probe was started; decides what a negative result means.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ProbePurpose {
+    /// Right after hiding: decide whether the page is in a call.
+    Sleep,
+    /// Warm-for-media re-check (audio stopped, or periodic): clears warmth if idle.
+    Media,
+    /// Gate before pulsing `MemoryUsageLevel::Low`.
+    Pulse,
+}
 
 pub struct Session {
     pub webview: WebView,
@@ -58,7 +85,15 @@ pub struct Session {
     pub reply_generation: Option<u64>,
     pub pending_reply_notif_id: Option<u64>,
     pub title: String,
+    /// Declined call whose headless DOM action has not reported completion yet.
+    pending_call_action: Option<u64>,
+    /// `MemoryUsageLevel::Low` is currently applied (mid-pulse).
+    memory_low: bool,
+    last_memory_pulse: Option<Instant>,
+    probe_token: u64,
+    probe_pending: Option<ProbePurpose>,
     crash_times: Vec<Instant>,
+    unresponsive_times: Vec<Instant>,
     pending_crash_kind: Option<i32>,
 }
 
@@ -163,7 +198,13 @@ pub fn open(
         reply_generation: None,
         pending_reply_notif_id: None,
         title: format!("Parley — {}", account.label),
+        pending_call_action: None,
+        memory_low: false,
+        last_memory_pulse: None,
+        probe_token: 0,
+        probe_pending: None,
         crash_times: Vec::new(),
+        unresponsive_times: Vec::new(),
         pending_crash_kind: None,
     })
 }
@@ -341,6 +382,12 @@ fn parse_page_ipc(window_id: WindowId, body: &str) -> Option<UserEvent> {
             reason,
         });
     }
+    if let Some(rest) = body.strip_prefix("call_action_done:") {
+        return Some(UserEvent::CallActionDone {
+            id: window_id,
+            notif_id: rest.parse::<u64>().ok()?,
+        });
+    }
     None
 }
 
@@ -363,9 +410,12 @@ pub fn browser_args(proxy: &Option<ParsedProxy>, max_js_heap_mb: u32) -> String 
     // TrySuspend is intentionally not used: it freezes scripts and the socket.
     // MemoryUsageTargetLevel::Low triggers Chromium's MemoryPressureListener
     // (V8::LowMemoryNotification across main + Workers, Blink cache purge, and
-    // PartitionAlloc MEM_DECOMMIT) while keeping WebSockets alive.
+    // PartitionAlloc MEM_DECOMMIT) while keeping WebSockets alive; it is only
+    // pulsed briefly, never held. UseEcoQoSForBackgroundProcess and the two
+    // --disable-*-throttling flags keep a hidden renderer out of Windows 11
+    // Efficiency Mode and keep WebRTC/signaling timers unclamped during calls.
     let mut args = String::from(
-        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache,Translate,AutofillServerCommunication,OptimizationHints,MediaRouter,DialMediaRouteProvider,GlobalMediaControls,PrivacySandboxAdsAPIs,BrowsingTopics,AttributionReportingCrossAppWeb,InterestFeedContentSuggestions,HeavyAdIntervention,IntensiveWakeUpThrottling,msEdgeCollections,msEdgeMiniMenu --autoplay-policy=no-user-gesture-required --process-per-site --disable-breakpad --disable-component-update --disable-domain-reliability --disable-metrics --disable-metrics-reporting --disable-sync --no-pings --disable-background-networking --disk-cache-size=134217728",
+        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache,Translate,AutofillServerCommunication,OptimizationHints,MediaRouter,DialMediaRouteProvider,GlobalMediaControls,PrivacySandboxAdsAPIs,BrowsingTopics,AttributionReportingCrossAppWeb,InterestFeedContentSuggestions,HeavyAdIntervention,IntensiveWakeUpThrottling,UseEcoQoSForBackgroundProcess,msEdgeCollections,msEdgeMiniMenu --disable-renderer-backgrounding --disable-background-timer-throttling --autoplay-policy=no-user-gesture-required --process-per-site --disable-breakpad --disable-component-update --disable-domain-reliability --disable-metrics --disable-metrics-reporting --disable-sync --no-pings --disable-background-networking --disk-cache-size=134217728",
     );
     if max_js_heap_mb >= 512 {
         args.push_str(&format!(
@@ -474,18 +524,26 @@ fn begin_sleep_inner(
     session.asleep = true;
     session.generation = session.generation.wrapping_add(1);
     session.reply_generation = None;
-    let generation = session.generation;
-    let id = session.window.id();
-    windows::kill_timer(&session.window, TIMER_TRIM);
-    windows::kill_timer(&session.window, TIMER_CALL_REPROBE);
-    windows::kill_timer(&session.window, TIMER_REPLY_SLEEP);
+    session.pending_call_action = None;
+    kill_sleep_timers(session);
     windows::kill_timer(&session.window, TIMER_REPLY_TIMEOUT);
+    session.probe_pending = None;
+    if session.memory_low {
+        restore_memory_normal(session);
+    }
+    // A blurred chat list must not outlive the window it was blurred for.
+    let _ = session.webview.evaluate_script(inject::focus_script(false));
     if hide_window {
         session.window.set_visible(false);
         logging::log(&format!("sleep {}", session.account_id));
     } else {
         logging::log(&format!("minimized sleep {}", session.account_id));
     }
+
+    // Hide immediately and never gate on the renderer: with `IsVisible == false`
+    // Chromium keeps the WebSocket, notifications and WebRTC audio running, and a
+    // hung renderer must not be able to keep the page "visible" forever.
+    set_rendering(&session.webview, false);
 
     // Fast native check: if WebView2 is actively outputting audio (call or voice
     // note), keep the media pipeline warm and rely on `IsDocumentPlayingAudioChanged`.
@@ -495,7 +553,7 @@ fn begin_sleep_inner(
     }
 
     // Secondary check catches muted or ringing calls with live WebRTC streams.
-    probe_call(session, generation, id, proxy);
+    probe_call(session, proxy, ProbePurpose::Sleep);
 }
 
 pub fn resume_from_minimize(session: &mut Session) {
@@ -504,16 +562,13 @@ pub fn resume_from_minimize(session: &mut Session) {
     }
     session.generation = session.generation.wrapping_add(1);
     session.reply_generation = None;
+    session.pending_call_action = None;
     session.asleep = false;
     session.warm_for_media = false;
     session.user_shown = true;
-    windows::kill_timer(&session.window, TIMER_TRIM);
-    windows::kill_timer(&session.window, TIMER_CALL_REPROBE);
-    windows::kill_timer(&session.window, TIMER_REPLY_SLEEP);
+    // Restore the memory level before the page becomes visible again.
+    reset_sleep_state(session);
     set_rendering(&session.webview, true);
-    let _ = session
-        .webview
-        .set_memory_usage_level(MemoryUsageLevel::Normal);
     layout(session);
     if windows::is_foreground(&session.window) {
         let _ = session.webview.evaluate_script(inject::focus_script(false));
@@ -522,66 +577,59 @@ pub fn resume_from_minimize(session: &mut Session) {
     logging::log(&format!("resume {}", session.account_id));
 }
 
-fn probe_call(
-    session: &Session,
-    generation: u64,
-    id: WindowId,
-    proxy: tao::event_loop::EventLoopProxy<UserEvent>,
-) {
-    let callback_proxy = proxy.clone();
-    let started = session
-        .webview
-        .evaluate_script_with_callback(inject::CALL_PROBE, move |value| {
-            let calling = value.trim().trim_matches('"') == "true";
-            let _ = callback_proxy.send_event(UserEvent::Probe {
-                id,
-                generation,
-                calling,
-            });
-        });
-    if started.is_err() {
-        let _ = proxy.send_event(UserEvent::Probe {
-            id,
-            generation,
-            calling: false,
-        });
+/// Cancels every sleep-side timer (memory pulse, probe, audio, trim, reprobe).
+fn kill_sleep_timers(session: &Session) {
+    for timer in [
+        TIMER_TRIM,
+        TIMER_CALL_REPROBE,
+        TIMER_REPLY_SLEEP,
+        TIMER_LOW_MEMORY,
+        TIMER_MEMORY_RELAX,
+        TIMER_PROBE_TIMEOUT,
+        TIMER_AUDIO_SUSTAINED,
+    ] {
+        windows::kill_timer(&session.window, timer);
     }
 }
 
-fn keep_warm_for_media(session: &mut Session, schedule_reprobe: bool) {
-    session.warm_for_media = true;
+fn restore_memory_normal(session: &mut Session) {
+    session.memory_low = false;
     let _ = session
         .webview
         .set_memory_usage_level(MemoryUsageLevel::Normal);
-    set_rendering(&session.webview, true);
-    if schedule_reprobe {
-        windows::set_timer(&session.window, TIMER_CALL_REPROBE, CALL_REPROBE_MS);
-    }
-    logging::log(&format!(
-        "{} hidden during active audio/call; media pipeline left warm",
-        session.account_id
-    ));
 }
 
-pub fn apply_probe(session: &mut Session, calling: bool, generation: u64, config: &Config) {
-    if !session.asleep || session.generation != generation {
-        return;
-    }
-    if calling || env::is_playing_audio(&session.webview) {
-        keep_warm_for_media(session, !env::is_playing_audio(&session.webview));
-        return;
-    }
-    enter_low_memory_sleep(session, config);
+/// Drops all sleep/memory/probe/audio state and restores `Normal` memory.
+fn reset_sleep_state(session: &mut Session) {
+    kill_sleep_timers(session);
+    session.probe_pending = None;
+    restore_memory_normal(session);
 }
 
-fn enter_low_memory_sleep(session: &mut Session, config: &Config) {
-    session.warm_for_media = false;
-    windows::kill_timer(&session.window, TIMER_CALL_REPROBE);
-    let _ = session
-        .webview
-        .set_memory_usage_level(MemoryUsageLevel::Low);
-    set_rendering(&session.webview, false);
+/// Delay before the next low-memory pulse attempt: the debounce, extended to
+/// whatever is left of the cooldown after the previous pulse.
+fn low_memory_delay_ms(last_pulse: Option<Instant>, now: Instant) -> u32 {
+    let remaining = match last_pulse {
+        Some(last) => MEMORY_PULSE_COOLDOWN.saturating_sub(now.saturating_duration_since(last)),
+        None => Duration::ZERO,
+    };
+    let ms = remaining.as_millis().min(u32::MAX as u128) as u32;
+    ms.max(LOW_MEMORY_DELAY_MS)
+}
 
+fn pulse_allowed(last_pulse: Option<Instant>, now: Instant) -> bool {
+    match last_pulse {
+        Some(last) => now.saturating_duration_since(last) >= MEMORY_PULSE_COOLDOWN,
+        None => true,
+    }
+}
+
+fn schedule_low_memory(session: &Session) {
+    let ms = low_memory_delay_ms(session.last_memory_pulse, Instant::now());
+    windows::set_timer(&session.window, TIMER_LOW_MEMORY, ms);
+}
+
+fn arm_trim(session: &Session, config: &Config) {
     if config.trim_working_set_secs > 0 {
         let ms = config
             .trim_working_set_secs
@@ -591,33 +639,166 @@ fn enter_low_memory_sleep(session: &mut Session, config: &Config) {
     }
 }
 
+fn probe_call(
+    session: &mut Session,
+    proxy: tao::event_loop::EventLoopProxy<UserEvent>,
+    purpose: ProbePurpose,
+) {
+    session.probe_token = session.probe_token.wrapping_add(1);
+    session.probe_pending = Some(purpose);
+    let token = session.probe_token;
+    let generation = session.generation;
+    let id = session.window.id();
+    // A wedged renderer never invokes the callback; the timer resolves it.
+    windows::set_timer(&session.window, TIMER_PROBE_TIMEOUT, PROBE_TIMEOUT_MS);
+    let callback_proxy = proxy.clone();
+    let started = session
+        .webview
+        .evaluate_script_with_callback(inject::CALL_PROBE, move |value| {
+            let calling = value.trim().trim_matches('"') == "true";
+            let _ = callback_proxy.send_event(UserEvent::Probe {
+                id,
+                generation,
+                token,
+                calling,
+            });
+        });
+    if started.is_err() {
+        let _ = proxy.send_event(UserEvent::Probe {
+            id,
+            generation,
+            token,
+            calling: false,
+        });
+    }
+}
+
+/// Marks the hidden session as media-active and cancels all memory-reduction
+/// timers. Never touches visibility: only `wake*`/`resume_from_minimize` may
+/// show the page, so a chime can't un-hide a minimized window's renderer.
+fn keep_warm_for_media(session: &mut Session, schedule_reprobe: bool) {
+    let newly_warm = !session.warm_for_media;
+    session.warm_for_media = true;
+    for timer in [
+        TIMER_LOW_MEMORY,
+        TIMER_MEMORY_RELAX,
+        TIMER_AUDIO_SUSTAINED,
+        TIMER_TRIM,
+    ] {
+        windows::kill_timer(&session.window, timer);
+    }
+    if session.memory_low {
+        restore_memory_normal(session);
+    }
+    if schedule_reprobe {
+        windows::set_timer(&session.window, TIMER_CALL_REPROBE, CALL_REPROBE_MS);
+    } else {
+        windows::kill_timer(&session.window, TIMER_CALL_REPROBE);
+    }
+    if newly_warm {
+        logging::log(&format!(
+            "{} hidden during active audio/call; media pipeline left warm",
+            session.account_id
+        ));
+    }
+}
+
+pub fn apply_probe(
+    session: &mut Session,
+    calling: bool,
+    generation: u64,
+    token: u64,
+    config: &Config,
+) {
+    if windows::is_shutting_down() {
+        return;
+    }
+    if !session.asleep || session.generation != generation || session.probe_token != token {
+        return;
+    }
+    // Already resolved (e.g. by the timeout): a late callback is ignored.
+    let Some(purpose) = session.probe_pending.take() else {
+        return;
+    };
+    windows::kill_timer(&session.window, TIMER_PROBE_TIMEOUT);
+    resolve_probe(session, purpose, calling, config);
+}
+
+fn resolve_probe(session: &mut Session, purpose: ProbePurpose, calling: bool, config: &Config) {
+    let playing = env::is_playing_audio(&session.webview);
+    if calling || playing {
+        keep_warm_for_media(session, !playing);
+        return;
+    }
+    match purpose {
+        ProbePurpose::Pulse => pulse_memory(session),
+        ProbePurpose::Sleep | ProbePurpose::Media => settle_asleep(session, config),
+    }
+}
+
+/// The hidden session is idle: keep rendering off, schedule trim and the
+/// (debounced, cooldown-limited) low-memory pulse.
+fn settle_asleep(session: &mut Session, config: &Config) {
+    session.warm_for_media = false;
+    windows::kill_timer(&session.window, TIMER_CALL_REPROBE);
+    set_rendering(&session.webview, false);
+    arm_trim(session, config);
+    schedule_low_memory(session);
+}
+
+/// Briefly applies `MemoryUsageLevel::Low` (GC, JIT eviction, cache purge) and
+/// relaxes back to `Normal` shortly after, keeping the page hidden throughout.
+fn pulse_memory(session: &mut Session) {
+    let now = Instant::now();
+    if !pulse_allowed(session.last_memory_pulse, now) {
+        schedule_low_memory(session);
+        return;
+    }
+    session.last_memory_pulse = Some(now);
+    session.memory_low = true;
+    let _ = session
+        .webview
+        .set_memory_usage_level(MemoryUsageLevel::Low);
+    windows::set_timer(&session.window, TIMER_MEMORY_RELAX, MEMORY_RELAX_MS);
+    logging::log(&format!("memory pulse {}", session.account_id));
+}
+
 pub fn on_audio_changed(
     session: &mut Session,
     playing: bool,
     config: &Config,
     proxy: tao::event_loop::EventLoopProxy<UserEvent>,
 ) {
-    if !session.asleep {
+    if windows::is_shutting_down() || !session.asleep {
         return;
     }
     if playing {
-        windows::kill_timer(&session.window, TIMER_TRIM);
-        windows::kill_timer(&session.window, TIMER_CALL_REPROBE);
-        if !session.warm_for_media {
-            keep_warm_for_media(session, false);
+        for timer in [
+            TIMER_LOW_MEMORY,
+            TIMER_MEMORY_RELAX,
+            TIMER_TRIM,
+            TIMER_CALL_REPROBE,
+        ] {
+            windows::kill_timer(&session.window, timer);
         }
-    } else if session.warm_for_media {
-        // Audio stopped while still hidden: double-check for a muted WebRTC
-        // call before dropping into low-memory sleep.
-        let generation = session.generation;
-        let id = session.window.id();
-        probe_call(session, generation, id, proxy);
-    } else if config.trim_working_set_secs > 0 {
-        let ms = config
-            .trim_working_set_secs
-            .saturating_mul(1000)
-            .min(u32::MAX as u64) as u32;
-        windows::set_timer(&session.window, TIMER_TRIM, ms);
+        if session.memory_low {
+            restore_memory_normal(session);
+        }
+        // Notification chimes last well under a second; only audio that is
+        // still playing when this fires is treated as a call or voice note.
+        if !session.warm_for_media {
+            windows::set_timer(&session.window, TIMER_AUDIO_SUSTAINED, AUDIO_SUSTAINED_MS);
+        }
+    } else {
+        windows::kill_timer(&session.window, TIMER_AUDIO_SUSTAINED);
+        if session.warm_for_media {
+            // Audio stopped while still hidden: double-check for a muted WebRTC
+            // call before dropping back to idle sleep.
+            probe_call(session, proxy, ProbePurpose::Media);
+        } else if session.reply_generation.is_none() {
+            arm_trim(session, config);
+            schedule_low_memory(session);
+        }
     }
 }
 
@@ -627,6 +808,9 @@ pub fn on_timer(
     config: &Config,
     proxy: tao::event_loop::EventLoopProxy<UserEvent>,
 ) {
+    if windows::is_shutting_down() {
+        return;
+    }
     match timer_id {
         TIMER_TRIM => {
             if session.asleep && !session.warm_for_media && !env::is_playing_audio(&session.webview)
@@ -636,9 +820,46 @@ pub fn on_timer(
         }
         TIMER_CALL_REPROBE => {
             if session.asleep && session.warm_for_media {
-                let generation = session.generation;
-                let id = session.window.id();
-                probe_call(session, generation, id, proxy);
+                probe_call(session, proxy, ProbePurpose::Media);
+            }
+        }
+        TIMER_LOW_MEMORY => {
+            if session.asleep
+                && !session.warm_for_media
+                && session.reply_generation.is_none()
+                && !env::is_playing_audio(&session.webview)
+            {
+                if pulse_allowed(session.last_memory_pulse, Instant::now()) {
+                    probe_call(session, proxy, ProbePurpose::Pulse);
+                } else {
+                    schedule_low_memory(session);
+                }
+            }
+        }
+        TIMER_PROBE_TIMEOUT => {
+            if let Some(purpose) = session.probe_pending.take() {
+                logging::log(&format!(
+                    "renderer probe timed out ({})",
+                    session.account_id
+                ));
+                if session.asleep {
+                    resolve_probe(session, purpose, false, config);
+                }
+            }
+        }
+        TIMER_MEMORY_RELAX => {
+            if session.memory_low {
+                restore_memory_normal(session);
+                if session.asleep && !session.warm_for_media {
+                    arm_trim(session, config);
+                    schedule_low_memory(session);
+                }
+            }
+        }
+        TIMER_AUDIO_SUSTAINED => {
+            if session.asleep && !session.warm_for_media && env::is_playing_audio(&session.webview)
+            {
+                keep_warm_for_media(session, false);
             }
         }
         TIMER_CRASH_RECOVER => {
@@ -646,7 +867,7 @@ pub fn on_timer(
                 recover_from_process_failed(session, kind);
             }
         }
-        TIMER_RESUME_NUDGE if !windows::is_shutting_down() => {
+        TIMER_RESUME_NUDGE => {
             let _ = session.webview.evaluate_script(inject::RESUME_NUDGE);
             if !session.asleep && session.window.is_visible() {
                 layout(session);
@@ -656,16 +877,17 @@ pub fn on_timer(
             let matches_gen = session.reply_generation == Some(session.generation);
             session.reply_generation = None;
             let not_shown = !session.window.is_visible() || session.window.is_minimized();
-            if matches_gen
-                && session.asleep
-                && not_shown
-                && !session.warm_for_media
-                && !env::is_playing_audio(&session.webview)
-            {
-                enter_low_memory_sleep(session, config);
+            if matches_gen && session.asleep && not_shown {
+                // Always drop headless rendering back off, even if a short chime
+                // is playing right now; audio continues with `IsVisible == false`.
+                set_rendering(&session.webview, false);
+                if !session.warm_for_media && !env::is_playing_audio(&session.webview) {
+                    settle_asleep(session, config);
+                }
             }
         }
         TIMER_REPLY_TIMEOUT => {
+            let had_reply = session.pending_reply_notif_id.is_some();
             if let Some(notif_id) = session.pending_reply_notif_id.take() {
                 let _ = proxy.send_event(UserEvent::ReplyResult {
                     id: session.window.id(),
@@ -673,6 +895,11 @@ pub fn on_timer(
                     ok: false,
                     reason: "Reply timed out".into(),
                 });
+            }
+            // The decline's DOM action never reported back (hung/failed JS):
+            // re-sleep anyway so the session can't stay headless-awake.
+            if session.pending_call_action.take().is_some() && !had_reply {
+                finish_quick_reply(session);
             }
         }
         _ => {}
@@ -701,12 +928,8 @@ fn wake_headless(session: &mut Session) {
     }
     session.generation = session.generation.wrapping_add(1);
     session.reply_generation = Some(session.generation);
-    windows::kill_timer(&session.window, TIMER_TRIM);
-    windows::kill_timer(&session.window, TIMER_CALL_REPROBE);
-    windows::kill_timer(&session.window, TIMER_REPLY_SLEEP);
-    let _ = session
-        .webview
-        .set_memory_usage_level(MemoryUsageLevel::Normal);
+    // Restore the memory level first, then let the renderer paint headlessly.
+    reset_sleep_state(session);
     set_rendering(&session.webview, true);
 }
 
@@ -719,6 +942,7 @@ pub fn answer_call(
     title: &str,
     accept: bool,
 ) {
+    let was_asleep = session.asleep;
     if accept {
         wake(session, app_state);
     } else {
@@ -726,8 +950,22 @@ pub fn answer_call(
     }
     let script = inject::call_action_script(notif_id, title, accept);
     let _ = session.webview.evaluate_script(&script);
-    if !accept {
-        finish_quick_reply(session);
+    if !accept && was_asleep {
+        // Re-sleep when the page reports the button press (`call_action_done`),
+        // not on a fixed delay that races the script's own polling. The shared
+        // reply timeout is the fallback if the script never reports back.
+        session.pending_call_action = Some(notif_id);
+        windows::set_timer(&session.window, TIMER_REPLY_TIMEOUT, REPLY_TIMEOUT_MS);
+    }
+}
+
+/// The page finished (or gave up) pressing Accept/Decline for `notif_id`.
+pub fn on_call_action_done(session: &mut Session, notif_id: u64) {
+    if session.pending_call_action == Some(notif_id) {
+        session.pending_call_action = None;
+        if session.pending_reply_notif_id.is_none() {
+            finish_quick_reply(session);
+        }
     }
 }
 
@@ -779,18 +1017,34 @@ fn recover_from_process_failed(session: &mut Session, kind: i32) {
         true
     } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE.0 {
         if !session.asleep {
-            logging::log(&format!(
-                "renderer unresponsive while visible ({}); leaving sync uninterrupted",
-                session.account_id
-            ));
-            false
+            // Tolerate a one-off hang so an initial sync isn't interrupted, but a
+            // second report inside the window means the renderer is truly wedged.
+            let now = Instant::now();
+            session
+                .unresponsive_times
+                .retain(|t| now.duration_since(*t) < CRASH_WINDOW);
+            let repeated = !session.unresponsive_times.is_empty();
+            session.unresponsive_times.push(now);
+            if repeated {
+                logging::log(&format!(
+                    "renderer still unresponsive while visible ({}); reloading",
+                    session.account_id
+                ));
+            } else {
+                logging::log(&format!(
+                    "renderer unresponsive while visible ({}); leaving sync uninterrupted",
+                    session.account_id
+                ));
+            }
+            repeated
         } else {
             true
         }
     } else {
         logging::log(&format!(
-            "process failed ({}): kind={kind}",
-            session.account_id
+            "process failed ({}): {} (kind={kind})",
+            session.account_id,
+            process_failed_kind_name(kind)
         ));
         false
     };
@@ -863,8 +1117,11 @@ pub fn rebuild_after_browser_exit(
             session.webview = webview;
             session.env_key = env_key;
             session.profile_dir = profile_dir;
+            session.probe_pending = None;
+            session.memory_low = false;
             if session.asleep {
-                enter_low_memory_sleep(session, config);
+                kill_sleep_timers(session);
+                settle_asleep(session, config);
             }
         }
         Err(err) => {
@@ -882,13 +1139,10 @@ pub fn wake(session: &mut Session, app_state: &AppState) {
     session.asleep = false;
     session.warm_for_media = false;
     session.user_shown = true;
-    windows::kill_timer(&session.window, TIMER_TRIM);
-    windows::kill_timer(&session.window, TIMER_CALL_REPROBE);
-    windows::kill_timer(&session.window, TIMER_REPLY_SLEEP);
+    session.pending_call_action = None;
+    // Restore the memory level before the page becomes visible again.
+    reset_sleep_state(session);
     set_rendering(&session.webview, true);
-    let _ = session
-        .webview
-        .set_memory_usage_level(MemoryUsageLevel::Normal);
     let _ = session.webview.evaluate_script(inject::focus_script(false));
     if session.needs_place {
         if let Some(saved) = app_state.accounts.get(&session.account_id) {
@@ -908,6 +1162,7 @@ pub fn wake(session: &mut Session, app_state: &AppState) {
     }
     session.window.set_minimized(false);
     session.window.set_visible(true);
+    layout(session);
     windows::foreground(&session.window);
     env::move_focus(&session.webview);
     logging::log(&format!("wake {}", session.account_id));
@@ -939,13 +1194,27 @@ pub fn reload(session: &mut Session, app_state: &AppState) {
 }
 
 pub fn shutdown(session: &Session) {
-    windows::kill_timer(&session.window, TIMER_TRIM);
-    windows::kill_timer(&session.window, TIMER_CALL_REPROBE);
+    kill_sleep_timers(session);
     windows::kill_timer(&session.window, TIMER_CRASH_RECOVER);
     windows::kill_timer(&session.window, TIMER_RESUME_NUDGE);
-    windows::kill_timer(&session.window, TIMER_REPLY_SLEEP);
     windows::kill_timer(&session.window, TIMER_REPLY_TIMEOUT);
     env::close_controller(&session.webview);
+}
+
+/// Human-readable `COREWEBVIEW2_PROCESS_FAILED_KIND` (values are ABI-stable).
+fn process_failed_kind_name(kind: i32) -> &'static str {
+    match kind {
+        0 => "browser process exited",
+        1 => "renderer exited",
+        2 => "renderer unresponsive",
+        3 => "subframe renderer exited",
+        4 => "utility process exited (network/audio service)",
+        5 => "sandbox helper exited",
+        6 => "GPU process exited",
+        7 => "plugin process exited",
+        8 => "plugin broker exited",
+        _ => "unknown process exited",
+    }
 }
 
 fn set_rendering(webview: &WebView, visible: bool) {
@@ -960,11 +1229,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn memory_pulse_is_debounced_and_cooldown_limited() {
+        let now = Instant::now();
+        // First pulse waits only the debounce.
+        assert_eq!(low_memory_delay_ms(None, now), LOW_MEMORY_DELAY_MS);
+        assert!(pulse_allowed(None, now));
+
+        // Right after a pulse, the next attempt waits out (almost) the whole cooldown.
+        let just_pulsed = now;
+        let soon = now + Duration::from_secs(10);
+        assert!(!pulse_allowed(Some(just_pulsed), soon));
+        let delay = low_memory_delay_ms(Some(just_pulsed), soon);
+        assert_eq!(
+            delay as u64,
+            (MEMORY_PULSE_COOLDOWN - Duration::from_secs(10)).as_millis() as u64
+        );
+
+        // Near the end of the cooldown the debounce is the floor.
+        let almost = now + MEMORY_PULSE_COOLDOWN - Duration::from_secs(1);
+        assert_eq!(
+            low_memory_delay_ms(Some(just_pulsed), almost),
+            LOW_MEMORY_DELAY_MS
+        );
+        assert!(!pulse_allowed(Some(just_pulsed), almost));
+        assert!(pulse_allowed(
+            Some(just_pulsed),
+            now + MEMORY_PULSE_COOLDOWN
+        ));
+    }
+
+    // Chimes resolve before the pulse debounce; the probe wait stays bounded.
+    const _: () = assert!(AUDIO_SUSTAINED_MS < LOW_MEMORY_DELAY_MS);
+    const _: () = assert!(PROBE_TIMEOUT_MS <= 2_000);
+    const _: () = assert!(MEMORY_RELAX_MS < LOW_MEMORY_DELAY_MS);
+
+    #[test]
+    fn process_failed_kinds_are_named() {
+        assert_eq!(process_failed_kind_name(6), "GPU process exited");
+        assert!(process_failed_kind_name(4).contains("audio"));
+        assert!(process_failed_kind_name(2).contains("unresponsive"));
+        assert_eq!(process_failed_kind_name(99), "unknown process exited");
+    }
+
+    #[test]
     fn browser_args_keep_wry_defaults_and_proxy() {
         let args = browser_args(&None, 0);
         assert!(args.contains("msWebOOUI"));
         assert!(args.contains("msSmartScreenProtection"));
         assert!(args.contains("IntensiveWakeUpThrottling"));
+        assert!(args.contains("UseEcoQoSForBackgroundProcess"));
+        assert!(args.contains("--disable-renderer-backgrounding"));
+        assert!(args.contains("--disable-background-timer-throttling"));
+        assert!(args.contains("--disk-cache-size=134217728"));
+        // Feature list must stay a single --disable-features argument.
+        assert_eq!(args.matches("--disable-features=").count(), 1);
         assert!(args.contains("--autoplay-policy=no-user-gesture-required"));
         assert!(args.contains("--process-per-site"));
         assert!(!args.contains("--expose-gc"));
@@ -1037,6 +1355,12 @@ mod tests {
         }
         assert!(parse_page_ipc(id, "notif_icon:7|").is_none());
         assert!(parse_page_ipc(id, "notif_icon:x|abc").is_none());
+
+        assert!(matches!(
+            parse_page_ipc(id, "call_action_done:12"),
+            Some(UserEvent::CallActionDone { notif_id: 12, .. })
+        ));
+        assert!(parse_page_ipc(id, "call_action_done:x").is_none());
 
         match parse_page_ipc(id, "reply_result:7|0|Unsent%20draft%20in%20chat") {
             Some(UserEvent::ReplyResult {

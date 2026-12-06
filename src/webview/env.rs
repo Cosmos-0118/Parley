@@ -128,6 +128,15 @@ impl EnvPool {
     }
 }
 
+/// `HRESULT_FROM_WIN32(ERROR_BUSY)`: the exclusive user-data-folder lock is still held.
+const HRESULT_ERROR_BUSY: u32 = 0x8007_00AA;
+const ENV_BUSY_RETRIES: u32 = 5;
+const ENV_BUSY_RETRY_MS: u64 = 250;
+
+fn is_udf_busy(err: &webview2_com::Error) -> bool {
+    matches!(err, webview2_com::Error::WindowsError(e) if e.code().0 as u32 == HRESULT_ERROR_BUSY)
+}
+
 fn create_environment(
     udf_dir: &std::path::Path,
     browser_args: &str,
@@ -147,26 +156,49 @@ fn create_environment(
     let com_options: ICoreWebView2EnvironmentOptions = options.into();
     let udf = HSTRING::from(udf_dir.as_os_str());
     let result: Rc<RefCell<Option<ICoreWebView2Environment>>> = Rc::new(RefCell::new(None));
-    let result_cb = Rc::clone(&result);
-    CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
-        Box::new(move |handler| unsafe {
-            CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &udf, &com_options, &handler)
+    let mut attempt = 1;
+    loop {
+        let result_cb = Rc::clone(&result);
+        let udf = udf.clone();
+        let com_options = com_options.clone();
+        let outcome = CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
+            Box::new(move |handler| unsafe {
+                CreateCoreWebView2EnvironmentWithOptions(
+                    PCWSTR::null(),
+                    &udf,
+                    &com_options,
+                    &handler,
+                )
                 .map_err(Into::into)
-        }),
-        Box::new(move |err, env| {
-            err?;
-            let env = env
-                .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_POINTER))?;
-            *result_cb.borrow_mut() = Some(env);
-            Ok(())
-        }),
-    )
-    .map_err(|err| {
-        format!(
-            "WebView2 environment failed: {err}\n\nWebView2 runtime: {}",
-            crate::WEBVIEW2_BOOTSTRAP
-        )
-    })?;
+            }),
+            Box::new(move |err, env| {
+                err?;
+                let env = env.ok_or_else(|| {
+                    windows::core::Error::from(windows::Win32::Foundation::E_POINTER)
+                })?;
+                *result_cb.borrow_mut() = Some(env);
+                Ok(())
+            }),
+        );
+        match outcome {
+            Ok(()) => break,
+            Err(err) if is_udf_busy(&err) && attempt <= ENV_BUSY_RETRIES => {
+                // A just-quit instance's msedgewebview2.exe may still hold the
+                // exclusive user-data-folder lock for a moment.
+                logging::log(&format!(
+                    "WebView2 user data folder busy ({env_key}); retry {attempt}/{ENV_BUSY_RETRIES}"
+                ));
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(ENV_BUSY_RETRY_MS));
+            }
+            Err(err) => {
+                return Err(format!(
+                    "WebView2 environment failed: {err}\n\nWebView2 runtime: {}",
+                    crate::WEBVIEW2_BOOTSTRAP
+                ));
+            }
+        }
+    }
 
     let env = result
         .borrow_mut()
