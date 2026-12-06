@@ -4,6 +4,19 @@ All notable changes to Parley are recorded here. The format follows [Keep a Chan
 
 ## Unreleased
 
+## v0.3.2
+
+### Fixes
+
+- **Startup retry:** Retry WebView2 environment creation (5 attempts, 250 ms apart) while the user-data folder lock is still held by a just-quit instance (`347310c`).
+- **Call action / sleep coordination:** The decline action now reports `call_action_done` so headless sessions re-sleep exactly when the page finishes, with the reply timeout as fallback (`347310c`).
+- **Call detection:** The call probe requires live media tracks and recognizes `wds-ic-call-end`/`wds-ic-end-call` icons plus End call / Leave call / Hang up labels (`347310c`).
+- **Meta AI selectors:** Narrowed to explicit Meta AI identity and removed per-`div` sibling walks to avoid expensive `:has()` invalidation and false matches on call UI (`347310c`).
+- **Blocked requests:** Blocked telemetry hosts get a CORS-valid `204` for WhatsApp origins, and repeat hits are summarized at most once per minute (`347310c`).
+- **Shutdown:** Ignore queued user events once the app is shutting down (`347310c`).
+
+**Full Changelog**: https://github.com/Cosmos-0118/Parley/compare/v0.3.1...v0.3.2
+
 ## v0.3.1
 
 ### Fixes
