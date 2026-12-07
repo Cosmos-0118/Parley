@@ -13,11 +13,11 @@ keywords = ["whatsapp", "webview2", "windows", "tray"]
 categories = ["gui"]
 
 [dependencies]
-global-hotkey = "0.10"
+global-hotkey = "0.11"
 serde = { version = "1", features = ["derive"] }
 tao = "0.38"
 toml = "1.2"
-tray-icon = "0.27"
+tray-icon = "0.28"
 webview2-com = "0.39"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com"] }
 windows-sys = { version = "0.61", features = [
