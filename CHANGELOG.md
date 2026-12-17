@@ -4,6 +4,24 @@ All notable changes to Parley are recorded here. The format follows [Keep a Chan
 
 ## Unreleased
 
+## v0.4.0
+
+### Changed
+
+- **Low-RAM, private defaults:** `privacy_style = "veil"`, `trim_working_set_secs = 90`, `max_js_heap_mb = 512`; untouched legacy default blocks in `config.toml` are migrated in place, edited ones are never overwritten (`f276ce8`).
+
+### Features
+
+- **Held low-memory sleep:** Hold `MemoryUsageLevel::Low` for the whole hidden sleep instead of a 3 s pulse, lower the sleeping renderer's Windows memory priority, and restore both on wake, call or quick reply (`f276ce8`).
+- **Toast renderer teardown:** Release the hidden toast WebView 45 s after the last pop-up and recreate it on demand (`f276ce8`).
+- **Telemetry stripping:** Block `dit.whatsapp.net` and Microsoft/Edge telemetry hosts, guard `navigator.sendBeacon`, disable Edge metrics/UKM/DIPS/Autofill AI/Copilot features and Skia Graphite/WebGPU, drop `--disable-renderer-backgrounding`, add leaner Chromium flags, and clean stale telemetry files from the profile at startup (`f276ce8`).
+
+### Fixes
+
+- **Recovery:** Hardened notification, call and session recovery flows, and capped the in-page notification map at 32 entries (`f276ce8`).
+
+**Full Changelog**: https://github.com/Cosmos-0118/Parley/compare/v0.3.2...v0.4.0
+
 ## v0.3.2
 
 ### Fixes
