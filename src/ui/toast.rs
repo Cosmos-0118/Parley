@@ -57,6 +57,8 @@ pub const TIMER_DEACTIVATE_CLOSE: usize = 0x6003;
 pub const TIMER_REVEAL_FALLBACK: usize = 0x6004;
 /// Safety net: recover when a freshly created toast renderer never says ready.
 pub const TIMER_READY_TIMEOUT: usize = 0x6005;
+/// Frees the toast WebView2 renderer once the popup has stayed hidden and idle.
+pub const TIMER_IDLE_TEARDOWN: usize = 0x6006;
 
 const POPUP_WIDTH_LOGICAL: i32 = 364;
 const POPUP_MIN_HEIGHT_LOGICAL: i32 = 96;
@@ -69,6 +71,9 @@ const SENT_CLOSE_MS: u32 = 1_050;
 const DEACTIVATE_CLOSE_MS: u32 = 350;
 const REVEAL_FALLBACK_MS: u32 = 120;
 const READY_TIMEOUT_MS: u32 = 3_000;
+/// A hidden toast host (and its ~50-90 MB renderer) is torn down after this
+/// long without a new notification; the next one recreates it lazily.
+const IDLE_TEARDOWN_MS: u32 = 45_000;
 /// Circuit breaker: at most this many host rebuilds within `RECOVERY_WINDOW`.
 const MAX_HOST_RECOVERIES: usize = 3;
 const RECOVERY_WINDOW: Duration = Duration::from_secs(60);
@@ -370,6 +375,18 @@ struct HostContext {
     proxy: EventLoopProxy<UserEvent>,
 }
 
+/// Whether the idle-teardown timer should destroy the toast host: it exists,
+/// is hidden, has nothing queued, and the user is neither hovering nor typing.
+fn idle_teardown_due(
+    has_host: bool,
+    visible: bool,
+    queue_empty: bool,
+    hovering: bool,
+    typing: bool,
+) -> bool {
+    has_host && !visible && queue_empty && !hovering && !typing
+}
+
 /// Manages Parley's side notification pop-up lifecycle, timing, and theme sync.
 pub struct ToastManager {
     store: ToastStore,
@@ -443,8 +460,10 @@ impl ToastManager {
         icon: String,
     ) {
         // A deactivation close left over from an earlier interaction must not
-        // kill a freshly arrived notification.
+        // kill a freshly arrived notification, and a pending idle teardown must
+        // not pull the host out from under it.
         self.cancel_timer(TIMER_DEACTIVATE_CLOSE);
+        self.cancel_timer(TIMER_IDLE_TEARDOWN);
         if !self.host_visible() {
             // Nothing is on screen, so any hover/typing state is stale.
             self.hovering = false;
@@ -507,6 +526,7 @@ impl ToastManager {
         if !self.host.as_ref().is_some_and(|h| h.ready) {
             return;
         }
+        self.cancel_timer(TIMER_IDLE_TEARDOWN);
         if let Some(host) = &self.host {
             let _ = host
                 .webview
@@ -617,6 +637,7 @@ impl ToastManager {
         if hovering {
             self.cancel_timer(TIMER_AUTO_DISMISS);
             self.cancel_timer(TIMER_DEACTIVATE_CLOSE);
+            self.cancel_timer(TIMER_IDLE_TEARDOWN);
         } else {
             self.arm_auto_dismiss();
         }
@@ -627,6 +648,7 @@ impl ToastManager {
         if typing {
             self.cancel_timer(TIMER_AUTO_DISMISS);
             self.cancel_timer(TIMER_DEACTIVATE_CLOSE);
+            self.cancel_timer(TIMER_IDLE_TEARDOWN);
         } else {
             self.arm_auto_dismiss();
         }
@@ -742,6 +764,18 @@ impl ToastManager {
                     self.recover_host();
                 }
             }
+            TIMER_IDLE_TEARDOWN => {
+                if idle_teardown_due(
+                    self.host.is_some(),
+                    self.host_visible(),
+                    self.store.is_empty(),
+                    self.hovering,
+                    self.typing,
+                ) {
+                    self.teardown_host();
+                    logging::log("toast host torn down after idle");
+                }
+            }
             TIMER_SENT_CLOSE => {
                 self.store.remove_sent_items();
                 if self.store.is_empty() {
@@ -778,6 +812,7 @@ impl ToastManager {
                 KillTimer(host.hwnd, TIMER_DEACTIVATE_CLOSE);
                 KillTimer(host.hwnd, TIMER_REVEAL_FALLBACK);
                 KillTimer(host.hwnd, TIMER_READY_TIMEOUT);
+                KillTimer(host.hwnd, TIMER_IDLE_TEARDOWN);
                 if let Some(state) = window_state(host.hwnd) {
                     state.controller.borrow_mut().take();
                 }
@@ -819,11 +854,14 @@ impl ToastManager {
         if broken {
             // The renderer is unreachable; the next notification recreates it.
             self.teardown_host();
+        } else {
+            self.set_timer(TIMER_IDLE_TEARDOWN, IDLE_TEARDOWN_MS);
         }
     }
 
     fn reveal_no_activate(&mut self) {
         self.cancel_timer(TIMER_REVEAL_FALLBACK);
+        self.cancel_timer(TIMER_IDLE_TEARDOWN);
         let Some(host) = &mut self.host else {
             return;
         };
@@ -2427,6 +2465,27 @@ mod tests {
             "".into(),
             false,
         )
+    }
+
+    #[test]
+    fn idle_teardown_only_fires_for_a_hidden_empty_untouched_host() {
+        assert!(idle_teardown_due(true, false, true, false, false));
+        // No host: nothing to tear down.
+        assert!(!idle_teardown_due(false, false, true, false, false));
+        // A visible popup, queued notifications, hover or typing all defer it.
+        assert!(!idle_teardown_due(true, true, true, false, false));
+        assert!(!idle_teardown_due(true, false, false, false, false));
+        assert!(!idle_teardown_due(true, false, true, true, false));
+        assert!(!idle_teardown_due(true, false, true, false, true));
+    }
+
+    #[test]
+    fn idle_teardown_is_longer_than_a_toast_and_a_burst_of_messages() {
+        // Notification bursts must reuse the live host instead of rebuilding it.
+        const _: () = assert!(IDLE_TEARDOWN_MS > AUTO_DISMISS_MS);
+        const _: () = assert!(IDLE_TEARDOWN_MS <= 60_000);
+        assert_ne!(TIMER_IDLE_TEARDOWN, TIMER_READY_TIMEOUT);
+        assert_ne!(TIMER_IDLE_TEARDOWN, TIMER_AUTO_DISMISS);
     }
 
     #[test]

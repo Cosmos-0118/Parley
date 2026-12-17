@@ -195,6 +195,38 @@ mod tests {
     }
 
     #[test]
+    fn default_blocklist_drops_telemetry_but_never_messaging_hosts() {
+        let policy = CompiledPolicy::new(&crate::config::Config::default().block_urls);
+        for blocked in [
+            "https://dit.whatsapp.net/v1/events",
+            "https://crashlogs.whatsapp.net/wa_clb_data",
+            "https://graph.facebook.com/v19/ping",
+            "https://pixel.facebook.com/",
+            "https://analytics.facebook.com/x",
+            "https://www.facebook.com/tr?id=1",
+            "https://events.data.microsoft.com/OneCollector/1.0/",
+            "https://self.events.data.microsoft.com/OneCollector/1.0/",
+            "https://browser.events.data.msn.com/OneCollector/1.0/",
+            "https://nav.smartscreen.microsoft.com/api",
+            "https://edge.microsoft.com/abuse",
+        ] {
+            assert!(policy.is_blocked(blocked), "{blocked} should be blocked");
+        }
+        for allowed in [
+            "https://web.whatsapp.com/",
+            "wss://web.whatsapp.com/ws/chat",
+            "https://static.whatsapp.net/rsrc.php/v3/app.js",
+            "https://mmg.whatsapp.net/v/t62/media",
+            "https://pps.whatsapp.net/v/t61/avatar",
+            "https://media.whatsapp.net/file",
+            "https://www.facebook.com/translate",
+            "https://microsoft.com/",
+        ] {
+            assert!(!policy.is_blocked(allowed), "{allowed} must stay allowed");
+        }
+    }
+
+    #[test]
     fn navigation_stays_on_whatsapp() {
         assert!(navigation_allowed("https://web.whatsapp.com/"));
         assert!(navigation_allowed("https://mmg.whatsapp.net/media"));

@@ -32,7 +32,6 @@ pub const TIMER_RESUME_NUDGE: usize = titlebar::TIMER_ID_BASE + 4;
 pub const TIMER_REPLY_SLEEP: usize = titlebar::TIMER_ID_BASE + 5;
 pub const TIMER_REPLY_TIMEOUT: usize = titlebar::TIMER_ID_BASE + 6;
 pub const TIMER_LOW_MEMORY: usize = titlebar::TIMER_ID_BASE + 7;
-pub const TIMER_MEMORY_RELAX: usize = titlebar::TIMER_ID_BASE + 8;
 pub const TIMER_PROBE_TIMEOUT: usize = titlebar::TIMER_ID_BASE + 9;
 pub const TIMER_AUDIO_SUSTAINED: usize = titlebar::TIMER_ID_BASE + 10;
 
@@ -41,14 +40,11 @@ const CRASH_DEBOUNCE_MS: u32 = 500;
 const RESUME_SETTLE_MS: u32 = 1_500;
 const REPLY_SLEEP_MS: u32 = 650;
 const REPLY_TIMEOUT_MS: u32 = 5_000;
-/// Hidden sessions wait this long before the first low-memory pulse so brief
-/// hide/show cycles never touch V8/Blink caches.
-const LOW_MEMORY_DELAY_MS: u32 = 45_000;
-/// How long the renderer is held at `MemoryUsageLevel::Low` per pulse.
-const MEMORY_RELAX_MS: u32 = 3_000;
-/// Minimum gap between pulses so repeated sleep/wake or audio events never
-/// thrash `LowMemoryNotification` GC / JIT eviction.
-const MEMORY_PULSE_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+/// Hidden sessions wait this long (then confirm idle) before `MemoryUsageLevel::Low`
+/// is applied, so rapid hide/show cycles never churn V8/Blink caches. Once
+/// applied it is HELD until wake / media-warm / quick reply, because a single
+/// pulse lets the renderer grow right back while still hidden.
+const LOW_MEMORY_DELAY_MS: u32 = 15_000;
 /// Upper bound on a renderer liveness probe; a hung renderer never calls back.
 const PROBE_TIMEOUT_MS: u32 = 2_000;
 /// Notification chimes last well under this; only longer audio counts as media.
@@ -63,8 +59,40 @@ enum ProbePurpose {
     Sleep,
     /// Warm-for-media re-check (audio stopped, or periodic): clears warmth if idle.
     Media,
-    /// Gate before pulsing `MemoryUsageLevel::Low`.
-    Pulse,
+    /// Gate before holding `MemoryUsageLevel::Low`.
+    LowMemory,
+}
+
+/// Whether `MemoryUsageLevel::Low` is currently held on a hidden renderer.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct MemoryHold {
+    low: bool,
+}
+
+impl MemoryHold {
+    fn is_low(self) -> bool {
+        self.low
+    }
+
+    /// Marks `Low` as held; true when the level must actually be set now.
+    fn engage(&mut self) -> bool {
+        !std::mem::replace(&mut self.low, true)
+    }
+
+    /// Marks `Low` as released; true when the level must be restored now.
+    fn release(&mut self) -> bool {
+        std::mem::replace(&mut self.low, false)
+    }
+}
+
+/// Hidden, idle, and not mid quick-reply/call/audio: safe to hold `Low`.
+fn low_memory_eligible(
+    asleep: bool,
+    warm_for_media: bool,
+    reply_pending: bool,
+    playing_audio: bool,
+) -> bool {
+    asleep && !warm_for_media && !reply_pending && !playing_audio
 }
 
 pub struct Session {
@@ -87,9 +115,10 @@ pub struct Session {
     pub title: String,
     /// Declined call whose headless DOM action has not reported completion yet.
     pending_call_action: Option<u64>,
-    /// `MemoryUsageLevel::Low` is currently applied (mid-pulse).
-    memory_low: bool,
-    last_memory_pulse: Option<Instant>,
+    /// `MemoryUsageLevel::Low` hold state while asleep.
+    memory: MemoryHold,
+    /// Low Windows memory priority on the sleeping renderer process.
+    renderer_priority: env::RendererPriority,
     probe_token: u64,
     probe_pending: Option<ProbePurpose>,
     crash_times: Vec<Instant>,
@@ -199,8 +228,8 @@ pub fn open(
         pending_reply_notif_id: None,
         title: format!("Parley — {}", account.label),
         pending_call_action: None,
-        memory_low: false,
-        last_memory_pulse: None,
+        memory: MemoryHold::default(),
+        renderer_priority: env::RendererPriority::default(),
         probe_token: 0,
         probe_pending: None,
         crash_times: Vec::new(),
@@ -406,22 +435,149 @@ fn decide_permission(kind: PermissionKind) -> PermissionResponse {
     }
 }
 
-pub fn browser_args(proxy: &Option<ParsedProxy>, max_js_heap_mb: u32) -> String {
+/// Smallest V8 old-space cap accepted from `max_js_heap_mb` (MiB); smaller
+/// non-zero values would starve WhatsApp Web and are ignored.
+pub const MIN_JS_HEAP_MB: u32 = 256;
+
+/// One `--disable-features=` list (Chromium honours only the last such switch).
+/// Timer/EcoQoS entries keep a hidden renderer's WebSocket and WebRTC timers
+/// unclamped. Spellcheck, WebRTC, Canvas2D, IndexedDB/ServiceWorker,
+/// notifications and clipboard are intentionally NOT listed.
+const DISABLED_FEATURES: &[&str] = &[
+    // Timer clamping / Efficiency Mode: must stay off for sockets and calls.
+    "IntensiveWakeUpThrottling",
+    "UseEcoQoSForBackgroundProcess",
+    // Process / GPU bloat for a 2D chat app.
+    "SpareRendererForSitePerProcess",
+    "SkiaGraphite",
+    "UseSkiaGraphite",
+    "WebGPU",
+    // Telemetry, experiments, diagnostics.
+    "MetricsReporting",
+    "StructuredMetrics",
+    "Ukm",
+    "CrashReporting",
+    "msEdgeFavoritesDiagnostic",
+    "msEdgeSettingsDiagnostic",
+    "msEdgeFeedback",
+    "msEdgePerformanceDetector",
+    "msEdgeNurturingFramework",
+    "msEdgeAccountConsistency",
+    // Edge / browser bloat.
+    "DIPS",
+    "AutofillAi",
+    "AutofillServerCommunication",
+    "AutofillEnableAccountWalletStorage",
+    "OptimizationHints",
+    "OptimizationGuideModelDownloading",
+    "OptimizationTargetPrediction",
+    "msEdgeShopping",
+    "msEdgeSidebarV2",
+    "msEdgeCopilot",
+    "msEdgeDiscover",
+    "msEdgeWorkspaces",
+    "msEdgeReadAloud",
+    "msEdgeSplitScreen",
+    "msEdgeCollections",
+    "msEdgeMiniMenu",
+    "msWebOOUI",
+    "msPdfOOUI",
+    "msSmartScreenProtection",
+    "msEnhancedTrackingPreventionEnabled",
+    // Unused web APIs, ads, casting.
+    "MediaRouter",
+    "DialMediaRouteProvider",
+    "CastMediaRouteProvider",
+    "GlobalMediaControls",
+    "LiveCaption",
+    "Translate",
+    "BackForwardCache",
+    "HeavyAdIntervention",
+    "PrivacySandboxAdsAPIs",
+    "BrowsingTopics",
+    "AttributionReportingCrossAppWeb",
+    "Fledge",
+    "InterestFeedContentSuggestions",
+    "WebBluetooth",
+    "WebUSB",
+    "WebHID",
+    "WebSerial",
+    "WebNFC",
+    "WebXR",
+];
+
+/// Plain switches. NOTE: `--disable-renderer-backgrounding` is deliberately
+/// absent: it blocks Chromium's hidden-renderer Blink/V8/PartitionAlloc purgers.
+/// Timers stay safe via `--disable-background-timer-throttling` plus the two
+/// disabled features above.
+const BROWSER_SWITCHES: &[&str] = &[
+    "--disable-background-timer-throttling",
+    "--autoplay-policy=no-user-gesture-required",
+    "--process-per-site",
+    // Telemetry / crash / experiments.
+    "--disable-breakpad",
+    "--disable-crash-reporter",
+    "--disable-component-update",
+    "--disable-domain-reliability",
+    "--disable-metrics",
+    "--disable-metrics-reporting",
+    "--disable-sync",
+    "--no-pings",
+    "--disable-background-networking",
+    "--disable-field-trial-config",
+    "--disable-logging",
+    "--log-level=3",
+    "--disable-client-side-phishing-detection",
+    // Unneeded browser subsystems.
+    "--disable-default-apps",
+    "--disable-extensions",
+    "--disable-print-preview",
+    "--disable-speech-api",
+    "--disable-speech-synthesis-api",
+    "--no-first-run",
+    "--no-default-browser-check",
+    // Memory.
+    "--num-raster-threads=1",
+    "--disk-cache-size=33554432",
+    "--media-cache-size=33554432",
+];
+
+/// Renderers Chromium may keep: one per account plus a service/utility spare.
+fn renderer_process_limit(account_count: usize) -> usize {
+    account_count.saturating_add(1).max(2)
+}
+
+/// `--js-flags` value (quoted, space-separated V8 flags).
+fn js_flags(max_js_heap_mb: u32) -> String {
+    let mut flags = String::from("--memory-reducer");
+    if max_js_heap_mb >= MIN_JS_HEAP_MB {
+        flags.push_str(&format!(" --max-old-space-size={max_js_heap_mb}"));
+    }
+    flags
+}
+
+pub fn browser_args(
+    proxy: &Option<ParsedProxy>,
+    max_js_heap_mb: u32,
+    account_count: usize,
+) -> String {
     // TrySuspend is intentionally not used: it freezes scripts and the socket.
     // MemoryUsageTargetLevel::Low triggers Chromium's MemoryPressureListener
     // (V8::LowMemoryNotification across main + Workers, Blink cache purge, and
-    // PartitionAlloc MEM_DECOMMIT) while keeping WebSockets alive; it is only
-    // pulsed briefly, never held. UseEcoQoSForBackgroundProcess and the two
+    // PartitionAlloc MEM_DECOMMIT) while keeping WebSockets alive; it is held
+    // for the whole sleep. UseEcoQoSForBackgroundProcess and the
     // --disable-*-throttling flags keep a hidden renderer out of Windows 11
     // Efficiency Mode and keep WebRTC/signaling timers unclamped during calls.
-    let mut args = String::from(
-        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache,Translate,AutofillServerCommunication,OptimizationHints,MediaRouter,DialMediaRouteProvider,GlobalMediaControls,PrivacySandboxAdsAPIs,BrowsingTopics,AttributionReportingCrossAppWeb,InterestFeedContentSuggestions,HeavyAdIntervention,IntensiveWakeUpThrottling,UseEcoQoSForBackgroundProcess,msEdgeCollections,msEdgeMiniMenu --disable-renderer-backgrounding --disable-background-timer-throttling --autoplay-policy=no-user-gesture-required --process-per-site --disable-breakpad --disable-component-update --disable-domain-reliability --disable-metrics --disable-metrics-reporting --disable-sync --no-pings --disable-background-networking --disk-cache-size=134217728",
-    );
-    if max_js_heap_mb >= 512 {
-        args.push_str(&format!(
-            " --js-flags=--max-old-space-size={max_js_heap_mb}"
-        ));
+    let mut args = format!("--disable-features={}", DISABLED_FEATURES.join(","));
+    for switch in BROWSER_SWITCHES {
+        args.push(' ');
+        args.push_str(switch);
     }
+    args.push_str(&format!(
+        " --renderer-process-limit={}",
+        renderer_process_limit(account_count)
+    ));
+    args.push_str(&format!(" --js-flags=\"{}\"", js_flags(max_js_heap_mb)));
     if let Some(proxy) = proxy {
         args.push_str(" --proxy-server=");
         args.push_str(&proxy.scheme);
@@ -528,7 +684,7 @@ fn begin_sleep_inner(
     kill_sleep_timers(session);
     windows::kill_timer(&session.window, TIMER_REPLY_TIMEOUT);
     session.probe_pending = None;
-    if session.memory_low {
+    if session.memory.is_low() {
         restore_memory_normal(session);
     }
     // A blurred chat list must not outlive the window it was blurred for.
@@ -584,7 +740,6 @@ fn kill_sleep_timers(session: &Session) {
         TIMER_CALL_REPROBE,
         TIMER_REPLY_SLEEP,
         TIMER_LOW_MEMORY,
-        TIMER_MEMORY_RELAX,
         TIMER_PROBE_TIMEOUT,
         TIMER_AUDIO_SUSTAINED,
     ] {
@@ -592,11 +747,29 @@ fn kill_sleep_timers(session: &Session) {
     }
 }
 
+/// Restores `MemoryUsageLevel::Normal` and the default Windows memory priority.
 fn restore_memory_normal(session: &mut Session) {
-    session.memory_low = false;
+    session.memory.release();
     let _ = session
         .webview
         .set_memory_usage_level(MemoryUsageLevel::Normal);
+    session.renderer_priority.restore();
+}
+
+/// Holds `MemoryUsageLevel::Low` (V8 GC + JIT eviction, Blink cache purge,
+/// PartitionAlloc decommit) and a low Windows memory priority on the hidden
+/// renderer until `restore_memory_normal`. WebSockets and timers keep running.
+fn hold_low_memory(session: &mut Session) {
+    if !session.memory.engage() {
+        return;
+    }
+    let _ = session
+        .webview
+        .set_memory_usage_level(MemoryUsageLevel::Low);
+    session
+        .renderer_priority
+        .lower(&session.webview, session.account_id.clone());
+    logging::log(&format!("memory low held {}", session.account_id));
 }
 
 /// Drops all sleep/memory/probe/audio state and restores `Normal` memory.
@@ -606,27 +779,10 @@ fn reset_sleep_state(session: &mut Session) {
     restore_memory_normal(session);
 }
 
-/// Delay before the next low-memory pulse attempt: the debounce, extended to
-/// whatever is left of the cooldown after the previous pulse.
-fn low_memory_delay_ms(last_pulse: Option<Instant>, now: Instant) -> u32 {
-    let remaining = match last_pulse {
-        Some(last) => MEMORY_PULSE_COOLDOWN.saturating_sub(now.saturating_duration_since(last)),
-        None => Duration::ZERO,
-    };
-    let ms = remaining.as_millis().min(u32::MAX as u128) as u32;
-    ms.max(LOW_MEMORY_DELAY_MS)
-}
-
-fn pulse_allowed(last_pulse: Option<Instant>, now: Instant) -> bool {
-    match last_pulse {
-        Some(last) => now.saturating_duration_since(last) >= MEMORY_PULSE_COOLDOWN,
-        None => true,
-    }
-}
-
 fn schedule_low_memory(session: &Session) {
-    let ms = low_memory_delay_ms(session.last_memory_pulse, Instant::now());
-    windows::set_timer(&session.window, TIMER_LOW_MEMORY, ms);
+    if !session.memory.is_low() {
+        windows::set_timer(&session.window, TIMER_LOW_MEMORY, LOW_MEMORY_DELAY_MS);
+    }
 }
 
 fn arm_trim(session: &Session, config: &Config) {
@@ -679,15 +835,10 @@ fn probe_call(
 fn keep_warm_for_media(session: &mut Session, schedule_reprobe: bool) {
     let newly_warm = !session.warm_for_media;
     session.warm_for_media = true;
-    for timer in [
-        TIMER_LOW_MEMORY,
-        TIMER_MEMORY_RELAX,
-        TIMER_AUDIO_SUSTAINED,
-        TIMER_TRIM,
-    ] {
+    for timer in [TIMER_LOW_MEMORY, TIMER_AUDIO_SUSTAINED, TIMER_TRIM] {
         windows::kill_timer(&session.window, timer);
     }
-    if session.memory_low {
+    if session.memory.is_low() {
         restore_memory_normal(session);
     }
     if schedule_reprobe {
@@ -731,36 +882,19 @@ fn resolve_probe(session: &mut Session, purpose: ProbePurpose, calling: bool, co
         return;
     }
     match purpose {
-        ProbePurpose::Pulse => pulse_memory(session),
+        ProbePurpose::LowMemory => hold_low_memory(session),
         ProbePurpose::Sleep | ProbePurpose::Media => settle_asleep(session, config),
     }
 }
 
 /// The hidden session is idle: keep rendering off, schedule trim and the
-/// (debounced, cooldown-limited) low-memory pulse.
+/// (debounced) held low-memory level.
 fn settle_asleep(session: &mut Session, config: &Config) {
     session.warm_for_media = false;
     windows::kill_timer(&session.window, TIMER_CALL_REPROBE);
     set_rendering(&session.webview, false);
     arm_trim(session, config);
     schedule_low_memory(session);
-}
-
-/// Briefly applies `MemoryUsageLevel::Low` (GC, JIT eviction, cache purge) and
-/// relaxes back to `Normal` shortly after, keeping the page hidden throughout.
-fn pulse_memory(session: &mut Session) {
-    let now = Instant::now();
-    if !pulse_allowed(session.last_memory_pulse, now) {
-        schedule_low_memory(session);
-        return;
-    }
-    session.last_memory_pulse = Some(now);
-    session.memory_low = true;
-    let _ = session
-        .webview
-        .set_memory_usage_level(MemoryUsageLevel::Low);
-    windows::set_timer(&session.window, TIMER_MEMORY_RELAX, MEMORY_RELAX_MS);
-    logging::log(&format!("memory pulse {}", session.account_id));
 }
 
 pub fn on_audio_changed(
@@ -773,19 +907,13 @@ pub fn on_audio_changed(
         return;
     }
     if playing {
-        for timer in [
-            TIMER_LOW_MEMORY,
-            TIMER_MEMORY_RELAX,
-            TIMER_TRIM,
-            TIMER_CALL_REPROBE,
-        ] {
+        for timer in [TIMER_LOW_MEMORY, TIMER_TRIM, TIMER_CALL_REPROBE] {
             windows::kill_timer(&session.window, timer);
         }
-        if session.memory_low {
-            restore_memory_normal(session);
-        }
-        // Notification chimes last well under a second; only audio that is
-        // still playing when this fires is treated as a call or voice note.
+        // Notification chimes last well under a second; leave the held Low
+        // memory state intact so incoming messages don't break sleep memory
+        // savings. Sustained audio (>= AUDIO_SUSTAINED_MS) promotes to
+        // `keep_warm_for_media`, which restores Normal memory.
         if !session.warm_for_media {
             windows::set_timer(&session.window, TIMER_AUDIO_SUSTAINED, AUDIO_SUSTAINED_MS);
         }
@@ -824,16 +952,15 @@ pub fn on_timer(
             }
         }
         TIMER_LOW_MEMORY => {
-            if session.asleep
-                && !session.warm_for_media
-                && session.reply_generation.is_none()
-                && !env::is_playing_audio(&session.webview)
+            if !session.memory.is_low()
+                && low_memory_eligible(
+                    session.asleep,
+                    session.warm_for_media,
+                    session.reply_generation.is_some(),
+                    env::is_playing_audio(&session.webview),
+                )
             {
-                if pulse_allowed(session.last_memory_pulse, Instant::now()) {
-                    probe_call(session, proxy, ProbePurpose::Pulse);
-                } else {
-                    schedule_low_memory(session);
-                }
+                probe_call(session, proxy, ProbePurpose::LowMemory);
             }
         }
         TIMER_PROBE_TIMEOUT => {
@@ -844,15 +971,6 @@ pub fn on_timer(
                 ));
                 if session.asleep {
                     resolve_probe(session, purpose, false, config);
-                }
-            }
-        }
-        TIMER_MEMORY_RELAX => {
-            if session.memory_low {
-                restore_memory_normal(session);
-                if session.asleep && !session.warm_for_media {
-                    arm_trim(session, config);
-                    schedule_low_memory(session);
                 }
             }
         }
@@ -1118,7 +1236,8 @@ pub fn rebuild_after_browser_exit(
             session.env_key = env_key;
             session.profile_dir = profile_dir;
             session.probe_pending = None;
-            session.memory_low = false;
+            session.memory = MemoryHold::default();
+            session.renderer_priority.reset();
             if session.asleep {
                 kill_sleep_timers(session);
                 settle_asleep(session, config);
@@ -1229,40 +1348,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn memory_pulse_is_debounced_and_cooldown_limited() {
-        let now = Instant::now();
-        // First pulse waits only the debounce.
-        assert_eq!(low_memory_delay_ms(None, now), LOW_MEMORY_DELAY_MS);
-        assert!(pulse_allowed(None, now));
-
-        // Right after a pulse, the next attempt waits out (almost) the whole cooldown.
-        let just_pulsed = now;
-        let soon = now + Duration::from_secs(10);
-        assert!(!pulse_allowed(Some(just_pulsed), soon));
-        let delay = low_memory_delay_ms(Some(just_pulsed), soon);
-        assert_eq!(
-            delay as u64,
-            (MEMORY_PULSE_COOLDOWN - Duration::from_secs(10)).as_millis() as u64
-        );
-
-        // Near the end of the cooldown the debounce is the floor.
-        let almost = now + MEMORY_PULSE_COOLDOWN - Duration::from_secs(1);
-        assert_eq!(
-            low_memory_delay_ms(Some(just_pulsed), almost),
-            LOW_MEMORY_DELAY_MS
-        );
-        assert!(!pulse_allowed(Some(just_pulsed), almost));
-        assert!(pulse_allowed(
-            Some(just_pulsed),
-            now + MEMORY_PULSE_COOLDOWN
-        ));
+    fn memory_hold_engages_once_and_releases_once() {
+        let mut hold = MemoryHold::default();
+        assert!(!hold.is_low());
+        // Releasing while never held is a no-op (wake without a prior hold).
+        assert!(!hold.release());
+        // First engage sets Low; repeats while held never re-trigger it.
+        assert!(hold.engage());
+        assert!(hold.is_low());
+        assert!(!hold.engage());
+        assert!(hold.is_low());
+        // Wake / media-warm / quick-reply restores Normal exactly once.
+        assert!(hold.release());
+        assert!(!hold.is_low());
+        assert!(!hold.release());
+        // A later sleep holds Low again.
+        assert!(hold.engage());
     }
 
-    // Chimes resolve before the pulse debounce; the probe wait stays bounded.
+    #[test]
+    fn low_memory_needs_an_idle_hidden_session() {
+        assert!(low_memory_eligible(true, false, false, false));
+        // Awake, in a call/media, mid quick-reply, or playing audio: never.
+        assert!(!low_memory_eligible(false, false, false, false));
+        assert!(!low_memory_eligible(true, true, false, false));
+        assert!(!low_memory_eligible(true, false, true, false));
+        assert!(!low_memory_eligible(true, false, false, true));
+    }
+
+    // Chimes resolve before the low-memory debounce; the probe wait stays bounded,
+    // and the debounce is short enough to matter but never instant.
     const _: () = assert!(AUDIO_SUSTAINED_MS < LOW_MEMORY_DELAY_MS);
     const _: () = assert!(PROBE_TIMEOUT_MS <= 2_000);
-    const _: () = assert!(MEMORY_RELAX_MS < LOW_MEMORY_DELAY_MS);
-
+    const _: () = assert!(LOW_MEMORY_DELAY_MS >= 10_000 && LOW_MEMORY_DELAY_MS <= 30_000);
     #[test]
     fn process_failed_kinds_are_named() {
         assert_eq!(process_failed_kind_name(6), "GPU process exited");
@@ -1272,26 +1390,97 @@ mod tests {
     }
 
     #[test]
-    fn browser_args_keep_wry_defaults_and_proxy() {
-        let args = browser_args(&None, 0);
-        assert!(args.contains("msWebOOUI"));
-        assert!(args.contains("msSmartScreenProtection"));
-        assert!(args.contains("IntensiveWakeUpThrottling"));
-        assert!(args.contains("UseEcoQoSForBackgroundProcess"));
-        assert!(args.contains("--disable-renderer-backgrounding"));
-        assert!(args.contains("--disable-background-timer-throttling"));
-        assert!(args.contains("--disk-cache-size=134217728"));
+    fn browser_args_keep_timers_safe_and_strip_telemetry() {
+        let args = browser_args(&None, 0, 1);
         // Feature list must stay a single --disable-features argument.
         assert_eq!(args.matches("--disable-features=").count(), 1);
-        assert!(args.contains("--autoplay-policy=no-user-gesture-required"));
-        assert!(args.contains("--process-per-site"));
+        for feature in [
+            "msWebOOUI",
+            "msSmartScreenProtection",
+            "IntensiveWakeUpThrottling",
+            "UseEcoQoSForBackgroundProcess",
+            "SpareRendererForSitePerProcess",
+            "SkiaGraphite",
+            "UseSkiaGraphite",
+            "WebGPU",
+            "MetricsReporting",
+            "Ukm",
+            "CrashReporting",
+            "msEdgeFavoritesDiagnostic",
+            "DIPS",
+            "AutofillAi",
+            "OptimizationGuideModelDownloading",
+            "msEdgeCopilot",
+            "CastMediaRouteProvider",
+            "LiveCaption",
+            "WebBluetooth",
+            "WebXR",
+        ] {
+            assert!(args.contains(feature), "missing {feature}");
+        }
+        // Timers and sockets must stay unthrottled, but renderer backgrounding
+        // (Chromium's hidden-renderer memory purgers) must be allowed.
+        assert!(args.contains("--disable-background-timer-throttling"));
+        assert!(!args.contains("--disable-renderer-backgrounding"));
+        for switch in [
+            "--num-raster-threads=1",
+            "--disk-cache-size=33554432",
+            "--media-cache-size=33554432",
+            "--renderer-process-limit=2",
+            "--disable-breakpad",
+            "--disable-crash-reporter",
+            "--disable-field-trial-config",
+            "--disable-logging",
+            "--log-level=3",
+            "--disable-client-side-phishing-detection",
+            "--disable-default-apps",
+            "--disable-extensions",
+            "--disable-print-preview",
+            "--disable-speech-api",
+            "--disable-speech-synthesis-api",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--autoplay-policy=no-user-gesture-required",
+            "--process-per-site",
+        ] {
+            assert!(args.split(' ').any(|a| a == switch), "missing {switch}");
+        }
+        // Features the app needs must never be disabled.
+        let features = args
+            .split(' ')
+            .find_map(|a| a.strip_prefix("--disable-features="))
+            .unwrap();
+        for needed in [
+            "Spellcheck",
+            "WebRTC",
+            "Notifications",
+            "IndexedDB",
+            "Canvas",
+        ] {
+            assert!(!features.contains(needed), "{needed} must stay enabled");
+        }
         assert!(!args.contains("--expose-gc"));
-        assert!(!args.contains("max-old-space-size"));
         assert!(!args.contains("proxy-server"));
+        // No cap below the minimum; the memory reducer is always on.
+        assert!(args.contains("--js-flags=\"--memory-reducer\""));
+        assert!(!args.contains("max-old-space-size"));
+    }
 
-        let capped = browser_args(&None, 1024);
-        assert!(capped.contains("--js-flags=--max-old-space-size=1024"));
+    #[test]
+    fn js_heap_cap_and_process_limit_scale() {
+        assert!(browser_args(&None, 255, 1).contains("--js-flags=\"--memory-reducer\""));
+        assert!(browser_args(&None, 256, 1)
+            .contains("--js-flags=\"--memory-reducer --max-old-space-size=256\""));
+        assert!(browser_args(&None, 1024, 1)
+            .contains("--js-flags=\"--memory-reducer --max-old-space-size=1024\""));
+        assert_eq!(renderer_process_limit(0), 2);
+        assert_eq!(renderer_process_limit(1), 2);
+        assert_eq!(renderer_process_limit(3), 4);
+        assert!(browser_args(&None, 0, 3).contains("--renderer-process-limit=4"));
+    }
 
+    #[test]
+    fn browser_args_add_proxy() {
         let args = browser_args(
             &Some(ParsedProxy {
                 scheme: "socks5".into(),
@@ -1299,6 +1488,7 @@ mod tests {
                 port: "9050".into(),
             }),
             0,
+            1,
         );
         assert!(args.contains("--proxy-server=socks5://127.0.0.1:9050"));
     }

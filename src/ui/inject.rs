@@ -119,7 +119,31 @@ pub fn initialization_script(config: &crate::config::Config) -> String {
   // app branding, click-to-chat navigation, and inline quick reply.
   var notifMap = new Map();
   var nextNotifId = 1;
+  // Hard cap so a long-lived session never retains stale Notification
+  // objects (and their data-URL icons); the oldest entries are evicted first.
   var MAX_NOTIFS = 32;
+
+  // Telemetry hosts are already dropped natively; answering sendBeacon locally
+  // also stops WhatsApp from allocating and queueing the beacon payloads.
+  var BEACON_BLOCKED = ["crashlogs.whatsapp.net", "dit.whatsapp.net", "analytics.facebook.com", "pixel.facebook.com", "graph.facebook.com"];
+  function beaconBlocked(url) {{
+    try {{
+      var u = new URL(String(url), location.href);
+      var h = u.hostname.toLowerCase();
+      for (var i = 0; i < BEACON_BLOCKED.length; i++) {{
+        var b = BEACON_BLOCKED[i];
+        if (h === b || h.endsWith("." + b)) return true;
+      }}
+      return (h === "facebook.com" || h === "www.facebook.com") &&
+        (u.pathname === "/tr" || u.pathname.indexOf("/tr/") === 0);
+    }} catch (e) {{ return false; }}
+  }}
+  if (typeof navigator.sendBeacon === "function") {{
+    var realBeacon = navigator.sendBeacon.bind(navigator);
+    navigator.sendBeacon = function (url, data) {{
+      return beaconBlocked(url) ? true : realBeacon(url, data);
+    }};
+  }}
 
   // Replaces unpaired UTF-16 surrogates (e.g. an emoji cut at a preview
   // boundary) so encodeURIComponent never throws URIError and blanks the field.
@@ -1046,6 +1070,34 @@ mod tests {
         assert!(CALL_PROBE.contains("End call"));
         assert!(CALL_PROBE.contains("Leave call"));
         assert!(CALL_PROBE.contains("Hang up"));
+    }
+
+    #[test]
+    fn notification_map_is_capped_and_evicts_oldest() {
+        let script = initialization_script(&Config::default());
+        assert!(script.contains("var MAX_NOTIFS = 32;"));
+        assert!(script.contains("while (notifMap.size > MAX_NOTIFS)"));
+        assert!(script.contains("notifMap.delete(oldest)"));
+        assert!(script.contains("notifMap.keys().next().value"));
+    }
+
+    #[test]
+    fn send_beacon_guard_covers_telemetry_hosts_only() {
+        let script = initialization_script(&Config::default());
+        assert!(script.contains("navigator.sendBeacon = function (url, data)"));
+        assert!(script.contains("realBeacon(url, data)"));
+        for host in [
+            "crashlogs.whatsapp.net",
+            "dit.whatsapp.net",
+            "analytics.facebook.com",
+            "pixel.facebook.com",
+            "graph.facebook.com",
+        ] {
+            assert!(script.contains(&format!("\"{host}\"")), "{host}");
+        }
+        assert!(script.contains("u.pathname === \"/tr\""));
+        // Messaging hosts must never be swallowed.
+        assert!(!script.contains("BEACON_BLOCKED = [\"web.whatsapp.com"));
     }
 
     #[test]

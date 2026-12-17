@@ -19,14 +19,18 @@ use windows_sys::Win32::System::JobObjects::{
     SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
-use windows_sys::Win32::System::ProcessStatus::EmptyWorkingSet;
+use windows_sys::Win32::System::ProcessStatus::{
+    EmptyWorkingSet, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{
     AttachThreadInput, CreateEventW, CreateMutexW, GetCurrentThreadId, OpenEventW, OpenProcess,
-    SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE, PROCESS_QUERY_INFORMATION,
-    PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    ProcessMemoryPriority, SetEvent, SetProcessInformation, WaitForSingleObject,
+    EVENT_MODIFY_STATE, INFINITE, MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_LOW,
+    MEMORY_PRIORITY_NORMAL, PROCESS_QUERY_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA,
+    PROCESS_TERMINATE,
 };
 use windows_sys::Win32::UI::Shell::{SetCurrentProcessExplicitAppUserModelID, ShellExecuteW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -370,6 +374,68 @@ pub fn trim_pids(pids: &[u32]) {
                 CloseHandle(handle);
             }
         }
+    }
+}
+
+/// Windows memory-manager priority for a hidden/asleep renderer: its standby
+/// pages are repurposed first. Unlike EcoQoS this never throttles CPU or timers.
+pub const MEMORY_PRIORITY_SLEEPING: u32 = MEMORY_PRIORITY_LOW;
+/// Default priority, restored on wake.
+pub const MEMORY_PRIORITY_AWAKE: u32 = MEMORY_PRIORITY_NORMAL;
+
+/// Sets `ProcessMemoryPriority` for ONLY the given renderer PIDs (best effort).
+pub fn set_memory_priority(pids: &[u32], priority: u32) {
+    let info = MEMORY_PRIORITY_INFORMATION {
+        MemoryPriority: priority,
+    };
+    unsafe {
+        for &pid in pids {
+            if pid == 0 {
+                continue;
+            }
+            let handle = OpenProcess(PROCESS_SET_INFORMATION, 0, pid);
+            if !handle.is_null() {
+                SetProcessInformation(
+                    handle,
+                    ProcessMemoryPriority,
+                    &info as *const MEMORY_PRIORITY_INFORMATION as *const _,
+                    std::mem::size_of::<MEMORY_PRIORITY_INFORMATION>() as u32,
+                );
+                CloseHandle(handle);
+            }
+        }
+    }
+}
+
+/// Working set and private commit of one process, in whole MiB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessMemory {
+    pub working_set_mb: u64,
+    pub private_mb: u64,
+}
+
+/// Reads a process's memory counters; `None` if it is gone or inaccessible.
+pub fn process_memory(pid: u32) -> Option<ProcessMemory> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut counters: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+        counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        let ok = K32GetProcessMemoryInfo(
+            handle,
+            &mut counters as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS,
+            counters.cb,
+        );
+        CloseHandle(handle);
+        (ok != 0).then_some(ProcessMemory {
+            working_set_mb: (counters.WorkingSetSize >> 20) as u64,
+            private_mb: (counters.PrivateUsage >> 20) as u64,
+        })
     }
 }
 

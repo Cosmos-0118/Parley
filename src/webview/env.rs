@@ -15,13 +15,14 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller2,
     ICoreWebView2Controller3, ICoreWebView2Environment, ICoreWebView2Environment13,
     ICoreWebView2Environment5, ICoreWebView2Environment8, ICoreWebView2EnvironmentOptions,
-    ICoreWebView2FrameInfo2, ICoreWebView2Profile4, ICoreWebView2Settings3, ICoreWebView2Settings4,
-    ICoreWebView2Settings5, ICoreWebView2Settings6, ICoreWebView2Settings8, ICoreWebView2_13,
-    ICoreWebView2_20, ICoreWebView2_24, ICoreWebView2_8, COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS,
-    COREWEBVIEW2_COLOR, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
-    COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
-    COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
-    COREWEBVIEW2_PROCESS_KIND_RENDERER, COREWEBVIEW2_SCROLLBAR_STYLE_FLUENT_OVERLAY,
+    ICoreWebView2FrameInfo2, ICoreWebView2Profile4, ICoreWebView2Profile6, ICoreWebView2Settings3,
+    ICoreWebView2Settings4, ICoreWebView2Settings5, ICoreWebView2Settings6, ICoreWebView2Settings8,
+    ICoreWebView2_13, ICoreWebView2_20, ICoreWebView2_24, ICoreWebView2_8,
+    COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS, COREWEBVIEW2_COLOR,
+    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
+    COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
+    COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT, COREWEBVIEW2_PROCESS_KIND_RENDERER,
+    COREWEBVIEW2_SCROLLBAR_STYLE_FLUENT_OVERLAY,
 };
 use webview2_com::{
     BrowserProcessExitedEventHandler, CoreWebView2EnvironmentOptions,
@@ -94,7 +95,8 @@ impl EnvPool {
             let environment = if let Some(existing) = self.shared.get(&env_key) {
                 existing.clone()
             } else {
-                let args = super::session::browser_args(proxy, config.max_js_heap_mb);
+                let args =
+                    super::session::browser_args(proxy, config.max_js_heap_mb, total_accounts);
                 let created = create_environment(&udf_dir, &args, &env_key, self.job, event_proxy)?;
                 self.shared.insert(env_key.clone(), created.clone());
                 created
@@ -108,7 +110,7 @@ impl EnvPool {
         } else {
             std::fs::create_dir_all(&legacy_dir).map_err(|err| err.to_string())?;
             let env_key = format!("account:{account_id}");
-            let args = super::session::browser_args(proxy, config.max_js_heap_mb);
+            let args = super::session::browser_args(proxy, config.max_js_heap_mb, total_accounts);
             let environment =
                 create_environment(&legacy_dir, &args, &env_key, self.job, event_proxy)?;
             Ok(ResolvedEnv {
@@ -144,12 +146,14 @@ fn create_environment(
     job: Option<WebViewJob>,
     proxy: EventLoopProxy<UserEvent>,
 ) -> Result<ICoreWebView2Environment, String> {
+    purge_stale_telemetry(udf_dir);
     let options = CoreWebView2EnvironmentOptions::default();
     unsafe {
         options.set_additional_browser_arguments(browser_args.to_string());
         options.set_exclusive_user_data_folder_access(true);
         options.set_is_custom_crash_reporting_enabled(true);
         options.set_enable_tracking_prevention(false);
+        options.set_allow_single_sign_on_using_os_primary_account(false);
         options.set_are_browser_extensions_enabled(false);
         options.set_scroll_bar_style(COREWEBVIEW2_SCROLLBAR_STYLE_FLUENT_OVERLAY);
     }
@@ -284,6 +288,17 @@ pub fn configure_webview(
                 let _ = s4.SetIsGeneralAutofillEnabled(false);
                 let _ = s4.SetIsPasswordAutosaveEnabled(false);
                 let _ = s4.SetAreHostObjectsAllowed(false);
+            }
+            // Profile-level twins of the autofill/password switches, so stored
+            // form data is never read or written even if page settings change.
+            if let Ok(profile) = core
+                .cast::<ICoreWebView2_13>()
+                .and_then(|wv13| wv13.Profile())
+            {
+                if let Ok(p6) = profile.cast::<ICoreWebView2Profile6>() {
+                    let _ = p6.SetIsGeneralAutofillEnabled(false);
+                    let _ = p6.SetIsPasswordAutosaveEnabled(false);
+                }
             }
             if let Ok(s5) = settings.cast::<ICoreWebView2Settings5>() {
                 let _ = s5.SetIsPinchZoomEnabled(false);
@@ -527,10 +542,11 @@ pub fn reload_core(webview: &wry::WebView) -> bool {
     unsafe { webview.webview().Reload().is_ok() }
 }
 
-/// Opt-in delayed working-set trim targeting ONLY this session's isolated
-/// renderer PID via `ICoreWebView2_20::FrameId` + `GetProcessExtendedInfos`.
-/// Never touches awake accounts or shared Browser/GPU/Utility processes.
-pub fn trim_session_renderer(webview: &wry::WebView, account_id: String) {
+/// Resolves the isolated renderer PID(s) hosting this session's top frame via
+/// `ICoreWebView2_20::FrameId` + `GetProcessExtendedInfos`, then calls `on_pids`
+/// (asynchronously, on the UI thread). Never reports shared Browser/GPU/Utility
+/// processes or other accounts' renderers.
+fn with_session_renderer_pids(webview: &wry::WebView, on_pids: impl FnOnce(Vec<u32>) + 'static) {
     unsafe {
         let Ok(wv20) = webview.webview().cast::<ICoreWebView2_20>() else {
             return;
@@ -595,13 +611,289 @@ pub fn trim_session_renderer(webview: &wry::WebView, account_id: String) {
                     }
                 }
                 if !renderer_pids.is_empty() {
-                    win::trim_pids(&renderer_pids);
-                    logging::log(&format!(
-                        "trimmed isolated renderer ({account_id}, pids={renderer_pids:?})"
-                    ));
+                    on_pids(renderer_pids);
                 }
                 Ok(())
             }));
         let _ = env13.GetProcessExtendedInfos(&handler);
+    }
+}
+
+/// `pid=123 ws=105MB private=420MB` for each PID, for `parley.log`.
+fn describe_memory(pids: &[u32]) -> String {
+    pids.iter()
+        .map(|&pid| match win::process_memory(pid) {
+            Some(m) => format!(
+                "pid={pid} ws={}MB private={}MB",
+                m.working_set_mb, m.private_mb
+            ),
+            None => format!("pid={pid} (unreadable)"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Opt-in delayed working-set trim targeting ONLY this session's isolated
+/// renderer PID. Never touches awake accounts or shared processes.
+pub fn trim_session_renderer(webview: &wry::WebView, account_id: String) {
+    with_session_renderer_pids(webview, move |pids| {
+        let before = describe_memory(&pids);
+        win::trim_pids(&pids);
+        logging::log(&format!(
+            "trimmed isolated renderer ({account_id}): before [{before}] after [{}]",
+            describe_memory(&pids)
+        ));
+    });
+}
+
+/// Holds a sleeping session's isolated renderer at a low Windows memory
+/// priority (`ProcessMemoryPriority`) so the memory manager reclaims its
+/// standby pages first, and restores it on wake. Unlike EcoQoS this never
+/// throttles CPU, timers or the WebSocket.
+#[derive(Clone, Default)]
+pub struct RendererPriority {
+    state: Rc<RendererPriorityState>,
+}
+
+#[derive(Default)]
+struct RendererPriorityState {
+    lowered: std::cell::Cell<bool>,
+    pids: RefCell<Vec<u32>>,
+}
+
+impl RendererPriority {
+    /// Lowers the renderer's memory priority once the PID lookup completes. A
+    /// `restore` that lands before the lookup finishes cancels it.
+    pub fn lower(&self, webview: &wry::WebView, account_id: String) {
+        if self.state.lowered.replace(true) {
+            return;
+        }
+        let state = Rc::clone(&self.state);
+        with_session_renderer_pids(webview, move |pids| {
+            if !state.lowered.get() {
+                return;
+            }
+            win::set_memory_priority(&pids, win::MEMORY_PRIORITY_SLEEPING);
+            logging::log(&format!(
+                "sleep memory priority low ({account_id}): [{}]",
+                describe_memory(&pids)
+            ));
+            *state.pids.borrow_mut() = pids;
+        });
+    }
+
+    /// Restores the default memory priority (wake, media-warm, quick reply).
+    pub fn restore(&self) {
+        if !self.state.lowered.replace(false) {
+            return;
+        }
+        let pids = std::mem::take(&mut *self.state.pids.borrow_mut());
+        if !pids.is_empty() {
+            win::set_memory_priority(&pids, win::MEMORY_PRIORITY_AWAKE);
+        }
+    }
+
+    /// Forgets recorded PIDs without touching processes (the renderer is gone).
+    pub fn reset(&self) {
+        self.state.lowered.set(false);
+        self.state.pids.borrow_mut().clear();
+    }
+}
+
+/// Entries under `EBWebView/` that only hold Chromium/Edge telemetry or
+/// diagnostics and are safe to delete. Never matches login or page data.
+fn is_stale_root_entry(name: &str) -> bool {
+    matches!(
+        name,
+        "BrowserMetrics-spare.pma" | "BrowserMetrics" | "watson_metadata"
+    )
+}
+
+/// Same, for entries inside a profile folder (`Default`, named profiles).
+fn is_stale_profile_entry(name: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "AutofillAiModelCache",
+        "AutofillStrikeDatabase",
+        "DawnGraphiteCache",
+        "DawnWebGPUCache",
+        "BudgetDatabase",
+        "BookmarkMergedSurfaceOrdering",
+    ];
+    const PREFIXES: &[&str] = &[
+        "favorites_diagnostic.log",
+        "settings_diagnostic.log",
+        "DIPS",
+    ];
+    EXACT.contains(&name) || PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
+
+fn remove_path(path: &std::path::Path) -> bool {
+    let removed = if path.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    removed.is_ok()
+}
+
+fn purge_dir_entries(dir: &std::path::Path, stale: fn(&str) -> bool) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_name().to_str().is_some_and(stale))
+        .filter(|entry| remove_path(&entry.path()))
+        .count()
+}
+
+/// Best-effort removal of stale telemetry/diagnostic artifacts from a user data
+/// folder before WebView2 starts. Locked or missing entries are ignored.
+pub fn purge_stale_telemetry(udf_dir: &std::path::Path) -> usize {
+    let base = udf_dir.join("EBWebView");
+    let mut removed = purge_dir_entries(&base, is_stale_root_entry);
+    removed += remove_path(&base.join("Crashpad").join("reports")) as usize;
+    if let Ok(entries) = std::fs::read_dir(&base) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            // Only profile folders (they carry a `Preferences` file).
+            if path.is_dir() && path.join("Preferences").is_file() {
+                removed += purge_dir_entries(&path, is_stale_profile_entry);
+            }
+        }
+    }
+    if removed > 0 {
+        logging::log(&format!(
+            "removed {removed} stale telemetry/diagnostic entries from {}",
+            base.display()
+        ));
+    }
+    removed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("parley-env-test-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn stale_entry_matchers_never_touch_login_or_page_data() {
+        for name in [
+            "BrowserMetrics-spare.pma",
+            "BrowserMetrics",
+            "watson_metadata",
+        ] {
+            assert!(is_stale_root_entry(name), "{name}");
+        }
+        for name in [
+            "AutofillAiModelCache",
+            "AutofillStrikeDatabase",
+            "DawnGraphiteCache",
+            "DawnWebGPUCache",
+            "BudgetDatabase",
+            "BookmarkMergedSurfaceOrdering",
+            "favorites_diagnostic.log",
+            "favorites_diagnostic.log.old",
+            "settings_diagnostic.log",
+            "DIPS",
+            "DIPS-wal",
+            "DIPS-journal",
+        ] {
+            assert!(is_stale_profile_entry(name), "{name}");
+        }
+        for name in [
+            "Local State",
+            "Cookies",
+            "Cookies-journal",
+            "IndexedDB",
+            "Local Storage",
+            "Session Storage",
+            "Preferences",
+            "Secure Preferences",
+            "Service Worker",
+            "Web Storage",
+            "Network",
+            "Crashpad",
+        ] {
+            assert!(!is_stale_root_entry(name), "{name}");
+            assert!(!is_stale_profile_entry(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn purge_removes_only_telemetry_artifacts() {
+        let udf = scratch("purge");
+        let base = udf.join("EBWebView");
+        let profile = base.join("Default");
+        fs::create_dir_all(profile.join("IndexedDB")).unwrap();
+        fs::create_dir_all(profile.join("DawnGraphiteCache")).unwrap();
+        fs::create_dir_all(base.join("BrowserMetrics")).unwrap();
+        fs::create_dir_all(base.join("Crashpad").join("reports")).unwrap();
+        for file in [
+            base.join("Local State"),
+            base.join("BrowserMetrics-spare.pma"),
+            base.join("watson_metadata"),
+            profile.join("Preferences"),
+            profile.join("Cookies"),
+            profile.join("DIPS-wal"),
+            profile.join("settings_diagnostic.log"),
+            profile.join("AutofillStrikeDatabase"),
+            profile.join("IndexedDB").join("keep.ldb"),
+            base.join("Crashpad").join("reports").join("dump.dmp"),
+        ] {
+            fs::write(file, b"x").unwrap();
+        }
+
+        let removed = purge_stale_telemetry(&udf);
+        assert_eq!(removed, 8);
+
+        for gone in [
+            base.join("BrowserMetrics-spare.pma"),
+            base.join("BrowserMetrics"),
+            base.join("watson_metadata"),
+            base.join("Crashpad").join("reports"),
+            profile.join("DIPS-wal"),
+            profile.join("settings_diagnostic.log"),
+            profile.join("AutofillStrikeDatabase"),
+            profile.join("DawnGraphiteCache"),
+        ] {
+            assert!(!gone.exists(), "{} should be gone", gone.display());
+        }
+        for kept in [
+            base.join("Local State"),
+            profile.join("Preferences"),
+            profile.join("Cookies"),
+            profile.join("IndexedDB").join("keep.ldb"),
+        ] {
+            assert!(kept.exists(), "{} must survive", kept.display());
+        }
+        // A second run (or a missing folder) is a quiet no-op.
+        assert_eq!(purge_stale_telemetry(&udf), 0);
+        assert_eq!(purge_stale_telemetry(&udf.join("missing")), 0);
+        let _ = fs::remove_dir_all(&udf);
+    }
+
+    #[test]
+    fn renderer_priority_restore_before_lookup_cancels_the_lowering() {
+        let priority = RendererPriority::default();
+        // Restoring a never-lowered renderer is a no-op and stays idempotent.
+        priority.restore();
+        priority.restore();
+        priority.reset();
+        assert!(!priority.state.lowered.get());
+        // Simulate `lower` having been requested, then wake before the PID
+        // lookup returned: the late callback must see `lowered == false`.
+        priority.state.lowered.set(true);
+        priority.restore();
+        assert!(!priority.state.lowered.get());
+        assert!(priority.state.pids.borrow().is_empty());
     }
 }

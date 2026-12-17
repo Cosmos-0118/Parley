@@ -73,10 +73,10 @@ On first run Parley writes `%LOCALAPPDATA%\Parley\config.toml` with every option
 start_in_tray = false
 hotkey = "ctrl+shift+w"
 blur_previews_when_unfocused = true
-privacy_style = "blur"          # or "veil" for zero GPU cost
+privacy_style = "veil"          # or "blur" (costs a little GPU)
 strip_backdrop_blur = true
-trim_working_set_secs = 0       # e.g. 90 on low-RAM machines; 0 disables
-max_js_heap_mb = 0              # 0 = Chromium default, >= 512 if set
+trim_working_set_secs = 90      # hidden-renderer trim; 0 disables
+max_js_heap_mb = 512           # 0 = Chromium default, otherwise >= 256
 hide_ui = ["Status", "Channels", "Communities", "Meta AI"]
 block_urls = ["https://crashlogs.whatsapp.net/", "https://pixel.facebook.com/"]
 
