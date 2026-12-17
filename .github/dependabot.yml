@@ -11,14 +11,20 @@ updates:
     commit-message:
       prefix: "chore(deps)"
     groups:
-      windows:
+      # tao, wry and webview2-com all share one `windows`/`windows-core` version
+      # (their types cross crate boundaries), so they must be bumped together.
+      webview-stack:
         patterns:
-          - "windows*"
-          - "webview2-com*"
-      ui-shell:
-        patterns:
+          - "windows"
           - "tao*"
           - "wry*"
+          - "webview2-com*"
+      # windows-sys is independent of the `windows` crate version.
+      windows-sys:
+        patterns:
+          - "windows-sys"
+      ui-shell:
+        patterns:
           - "tray-icon*"
           - "global-hotkey*"
 
