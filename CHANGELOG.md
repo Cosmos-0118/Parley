@@ -4,6 +4,19 @@ All notable changes to Parley are recorded here. The format follows [Keep a Chan
 
 ## Unreleased
 
+## v0.4.1
+
+### Fixes
+
+- **Titlebar:** Skip redundant window title updates to prevent flicker (`e85aa87`).
+- **Toast:** Create the toast WebView unfocused so pop-ups don't steal focus (`e85aa87`).
+
+### Maintenance
+
+- **Dependencies:** `global-hotkey` 0.11, `tray-icon` 0.28, `windows-sys` 0.101, `serde` 1.0.230, CodeQL action bumps; Dependabot groups `tao`/`wry`/`webview2-com` together (`2fd30b0`, `47c6a09`, `37a700f`, `28c0188`).
+
+**Full Changelog**: https://github.com/Cosmos-0118/Parley/compare/v0.4.0...v0.4.1
+
 ## v0.4.0
 
 ### Changed
