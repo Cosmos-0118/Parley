@@ -554,10 +554,8 @@ fn apply_title(
     let Some(session) = find_window(sessions, id) else {
         return;
     };
-    let shown = if title.trim().is_empty() {
-        format!("Parley — {}", session.label)
-    } else {
-        title
+    let Some(shown) = next_title(&session.title, &session.label, &title) else {
+        return;
     };
     session.window.set_title(&shown);
     session.title = shown.clone();
@@ -586,4 +584,36 @@ fn find_account<'a>(sessions: &'a mut [Session], account_id: &str) -> Option<&'a
     sessions
         .iter_mut()
         .find(|session| session.account_id == account_id)
+}
+
+fn next_title(current: &str, label: &str, incoming: &str) -> Option<String> {
+    let shown = if incoming.trim().is_empty() {
+        format!("Parley — {label}")
+    } else {
+        incoming.to_string()
+    };
+    (shown != current).then_some(shown)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_title;
+
+    #[test]
+    fn next_title_skips_redundant_updates_and_accepts_unread_changes() {
+        assert_eq!(next_title("WhatsApp", "Personal", "WhatsApp"), None);
+        assert_eq!(
+            next_title("WhatsApp", "Personal", "(1) WhatsApp").as_deref(),
+            Some("(1) WhatsApp")
+        );
+        assert_eq!(
+            next_title("(1) WhatsApp", "Personal", "WhatsApp").as_deref(),
+            Some("WhatsApp")
+        );
+        assert_eq!(next_title("Parley — Personal", "Personal", "   "), None);
+        assert_eq!(
+            next_title("WhatsApp", "Personal", "").as_deref(),
+            Some("Parley — Personal")
+        );
+    }
 }

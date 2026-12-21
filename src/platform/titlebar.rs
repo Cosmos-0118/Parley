@@ -18,10 +18,10 @@ use windows_sys::Win32::Graphics::Dwm::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush,
-    DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect, ScreenToClient,
-    SelectObject, SetBkMode, SetTextColor, SetViewportOrgEx, CLEARTYPE_QUALITY, DT_CENTER,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HDC, HFONT, PAINTSTRUCT,
-    SRCCOPY, TRANSPARENT,
+    DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect, RedrawWindow,
+    ScreenToClient, SelectObject, SetBkMode, SetTextColor, SetViewportOrgEx, CLEARTYPE_QUALITY,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HDC, HFONT,
+    PAINTSTRUCT, RDW_INVALIDATE, RDW_NOCHILDREN, RDW_NOERASE, RDW_UPDATENOW, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::System::Power::{
     RegisterSuspendResumeNotification, UnregisterSuspendResumeNotification, HPOWERNOTIFY,
@@ -32,16 +32,17 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DrawIconEx, GetClientRect, GetPropW, GetWindow, GetWindowLongPtrW, GetWindowTextW, IsZoomed,
-    KillTimer, PostMessageW, RemovePropW, SendMessageW, SetPropW, SetWindowLongPtrW, SetWindowPos,
-    DEVICE_NOTIFY_WINDOW_HANDLE, DI_NORMAL, GWL_STYLE, GW_CHILD, HTCAPTION, HTCLIENT, HTCLOSE,
-    HTMAXBUTTON, HTMINBUTTON, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_SMALL, NCCALCSIZE_PARAMS,
-    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE,
-    SM_CXPADDEDBORDER, SM_CYSIZEFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_GETICON, WM_NCACTIVATE,
-    WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE,
-    WM_NCMOUSEMOVE, WM_PAINT, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_SETFOCUS, WM_SETTEXT,
-    WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WS_VISIBLE,
+    DrawIconEx, GetClientRect, GetPropW, GetWindow, GetWindowLongPtrW, GetWindowTextW,
+    IsWindowVisible, IsZoomed, KillTimer, PostMessageW, RemovePropW, SendMessageW, SetPropW,
+    SetWindowLongPtrW, SetWindowPos, DEVICE_NOTIFY_WINDOW_HANDLE, DI_NORMAL, GWL_STYLE, GW_CHILD,
+    HTCAPTION, HTCLIENT, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HTTOP, HTTOPLEFT, HTTOPRIGHT,
+    ICON_SMALL, NCCALCSIZE_PARAMS, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, SC_CLOSE,
+    SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CXPADDEDBORDER, SM_CYSIZEFRAME, STYLESTRUCT,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_DPICHANGED,
+    WM_ENDSESSION, WM_ERASEBKGND, WM_GETICON, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY,
+    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT,
+    WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_SETFOCUS, WM_SETTEXT, WM_SIZE, WM_STYLECHANGING,
+    WM_SYSCOMMAND, WM_TIMER, WS_CLIPCHILDREN,
 };
 
 use crate::app::event::UserEvent;
@@ -51,6 +52,9 @@ use crate::platform::windows;
 const BAR_HEIGHT: i32 = 32;
 const BUTTON_WIDTH: i32 = 46;
 const SUBCLASS_ID: usize = 0x5041_5254;
+/// Undocumented UxTheme messages that paint classic non-client caption/frame chrome.
+const WM_NCUAHDRAWCAPTION: u32 = 0x00AE;
+const WM_NCUAHDRAWFRAME: u32 = 0x00AF;
 /// Timer IDs owned by Parley's host event loop.
 pub const TIMER_ID_BASE: usize = 0x5000;
 
@@ -155,6 +159,12 @@ pub fn install(
         if watch_power {
             let notify = RegisterSuspendResumeNotification(hwnd as _, DEVICE_NOTIFY_WINDOW_HANDLE);
             (*state).power_notify.set(notify);
+        }
+        // Prevent parent GDI erases/paints from drawing over the hosted WebView2 child.
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let clipped = enforce_clip_children(style);
+        if clipped != style {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, clipped as isize);
         }
         apply_frame(hwnd, initial_dark);
         SetWindowPos(
@@ -302,6 +312,31 @@ unsafe fn invalidate_bar(hwnd: HWND) {
             bottom: px(BAR_HEIGHT, dpi),
         };
         InvalidateRect(hwnd, &rect, 0);
+    }
+}
+
+/// Repaints only the titlebar strip synchronously when visible (no background
+/// erase, no child invalidation), so any non-client caption draw triggered by
+/// `DefWindowProc(WM_SETTEXT)` is overwritten in the same message tick.
+unsafe fn redraw_bar_now(hwnd: HWND) {
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 {
+            invalidate_bar(hwnd);
+            return;
+        }
+        let dpi = GetDpiForWindow(hwnd);
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: client_width(hwnd),
+            bottom: px(BAR_HEIGHT, dpi),
+        };
+        RedrawWindow(
+            hwnd,
+            &rect,
+            null_mut(),
+            RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW | RDW_NOCHILDREN,
+        );
     }
 }
 
@@ -463,13 +498,23 @@ unsafe extern "system" fn subclass_proc(
                 // lparam -1 stops Windows from painting its own caption.
                 return DefSubclassProc(hwnd, msg, wparam, -1);
             }
+            WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => {
+                return 0;
+            }
+            WM_STYLECHANGING if wparam == GWL_STYLE as WPARAM => {
+                // Keep WS_CLIPCHILDREN intact even when tao reapplies GWL_STYLE
+                // (e.g. maximize/restore/visibility transitions).
+                let styles = lparam as *mut STYLESTRUCT;
+                if !styles.is_null() {
+                    (*styles).styleNew = enforce_clip_children((*styles).styleNew);
+                }
+            }
             WM_SETTEXT => {
-                // Without this Windows briefly repaints the old caption.
-                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-                SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_VISIBLE as isize));
+                // Never toggle `WS_VISIBLE` here: flipping it via `SetWindowLongPtrW`
+                // makes DWM and the hosted WebView2 surface flicker/flash on every
+                // title update (e.g. unread-count changes on incoming messages).
                 let result = DefSubclassProc(hwnd, msg, wparam, lparam);
-                SetWindowLongPtrW(hwnd, GWL_STYLE, style);
-                invalidate_bar(hwnd);
+                redraw_bar_now(hwnd);
                 return result;
             }
             WM_SIZE | WM_DPICHANGED => {
@@ -697,5 +742,29 @@ unsafe fn draw_bar(
         SelectObject(mem, previous);
         DeleteObject(bitmap);
         DeleteDC(mem);
+    }
+}
+
+fn enforce_clip_children(style: u32) -> u32 {
+    style | WS_CLIPCHILDREN
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uah_messages_match_windows_constants() {
+        assert_eq!(WM_NCUAHDRAWCAPTION, 0x00AE);
+        assert_eq!(WM_NCUAHDRAWFRAME, 0x00AF);
+    }
+
+    #[test]
+    fn enforce_clip_children_preserves_existing_bits_and_sets_clip_children() {
+        let base = 0x00CF_0000u32;
+        let updated = enforce_clip_children(base);
+        assert_eq!(updated & base, base);
+        assert_ne!(updated & WS_CLIPCHILDREN, 0);
+        assert_eq!(enforce_clip_children(updated), updated);
     }
 }

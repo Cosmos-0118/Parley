@@ -1107,6 +1107,7 @@ fn create_host(
     let webview = WebViewBuilder::new()
         .with_environment(environment.clone())
         .with_incognito(true)
+        .with_focused(false)
         .with_bounds(Rect {
             position: PhysicalPosition::new(0, 0).into(),
             size: PhysicalSize::new(w.max(1) as u32, h.max(1) as u32).into(),
