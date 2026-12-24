@@ -4,10 +4,18 @@ All notable changes to Parley are recorded here. The format follows [Keep a Chan
 
 ## Unreleased
 
+## v0.4.2
+
 ### Fixes
 
-- **Lag after hiding:** The hidden-renderer working-set trim is now off by default (`trim_working_set_secs = 0`); untouched v0.4 config blocks are migrated. It pushed WhatsApp out of RAM without reducing private memory, so attaching media stalled while pages faulted back in.
-- **Media previews:** Drop `--num-raster-threads=1`, which serialized image decoding and raster on one thread.
+- **Lag after hiding:** The hidden-renderer working-set trim is now off by default (`trim_working_set_secs = 0`); untouched v0.4 config blocks are migrated. It pushed WhatsApp out of RAM without reducing private memory, so attaching media stalled while pages faulted back in (`1a8c0dd`).
+- **Media previews:** Drop `--num-raster-threads=1`, which serialized image decoding and raster on one thread (`1a8c0dd`).
+
+### Maintenance
+
+- **CI:** Bump `github/codeql-action` (`init` and `analyze`) from 4.39.6 to 4.39.7 (`e8bc350`).
+
+**Full Changelog**: https://github.com/Cosmos-0118/Parley/compare/v0.4.1...v0.4.2
 
 ## v0.4.1
 
