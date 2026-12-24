@@ -536,8 +536,8 @@ const BROWSER_SWITCHES: &[&str] = &[
     "--disable-speech-synthesis-api",
     "--no-first-run",
     "--no-default-browser-check",
-    // Memory.
-    "--num-raster-threads=1",
+    // Memory. Raster threads are left at Chromium's default on purpose: they
+    // also decode images, and a single one stalls the UI on attached photos.
     "--disk-cache-size=33554432",
     "--media-cache-size=33554432",
 ];
@@ -1423,7 +1423,6 @@ mod tests {
         assert!(args.contains("--disable-background-timer-throttling"));
         assert!(!args.contains("--disable-renderer-backgrounding"));
         for switch in [
-            "--num-raster-threads=1",
             "--disk-cache-size=33554432",
             "--media-cache-size=33554432",
             "--renderer-process-limit=2",

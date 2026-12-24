@@ -4,6 +4,11 @@ All notable changes to Parley are recorded here. The format follows [Keep a Chan
 
 ## Unreleased
 
+### Fixes
+
+- **Lag after hiding:** The hidden-renderer working-set trim is now off by default (`trim_working_set_secs = 0`); untouched v0.4 config blocks are migrated. It pushed WhatsApp out of RAM without reducing private memory, so attaching media stalled while pages faulted back in.
+- **Media previews:** Drop `--num-raster-threads=1`, which serialized image decoding and raster on one thread.
+
 ## v0.4.1
 
 ### Fixes

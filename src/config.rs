@@ -24,9 +24,9 @@ privacy_style = "veil"
 # backdrop-filter is a common cause of scroll stutter on WhatsApp Web.
 strip_backdrop_blur = true
 
-# Delayed working-set trim (seconds) of the hidden WhatsApp renderer. 0 disables
-# it (wake is then marginally faster).
-trim_working_set_secs = 90
+# Force the hidden WhatsApp renderer out of RAM this many seconds after hiding.
+# 0 (default) disables it: a trimmed window lags until it has paged back in.
+trim_working_set_secs = 0
 
 # V8 old-space heap cap in MiB (0 = Chromium default, otherwise >= 256).
 max_js_heap_mb = 512
@@ -95,7 +95,7 @@ impl Default for Config {
             blur_previews_when_unfocused: true,
             privacy_style: "veil".into(),
             strip_backdrop_blur: true,
-            trim_working_set_secs: 90,
+            trim_working_set_secs: 0,
             max_js_heap_mb: 512,
             hide_ui: vec![
                 "Status".into(),
@@ -137,6 +137,21 @@ const CURRENT_HIDE_UI_BLOCK: &str = r#"# Hide these controls from WhatsApp Web's
 # Any other entry matches the control's aria-label or title (case-insensitive).
 hide_ui = ["Status", "Channels", "Communities", "Meta AI"]"#;
 
+/// The v0.4 memory block, which trimmed the hidden renderer by default.
+const TRIMMING_MEMORY_BLOCK: &str = r#"# Delayed working-set trim (seconds) of the hidden WhatsApp renderer. 0 disables
+# it (wake is then marginally faster).
+trim_working_set_secs = 90
+
+# V8 old-space heap cap in MiB (0 = Chromium default, otherwise >= 256).
+max_js_heap_mb = 512"#;
+
+const CURRENT_MEMORY_BLOCK: &str = r#"# Force the hidden WhatsApp renderer out of RAM this many seconds after hiding.
+# 0 (default) disables it: a trimmed window lags until it has paged back in.
+trim_working_set_secs = 0
+
+# V8 old-space heap cap in MiB (0 = Chromium default, otherwise >= 256).
+max_js_heap_mb = 512"#;
+
 /// Verbatim default blocks written by older releases, paired with their
 /// current replacement. Only an UNEDITED legacy block is rewritten, so a user's
 /// own choices (including a changed value or comment) are never overwritten.
@@ -160,13 +175,9 @@ trim_working_set_secs = 0
 
 # Optional V8 old-space heap cap in MiB (0 = Chromium default, >= 512 if set).
 max_js_heap_mb = 0"#,
-        r#"# Delayed working-set trim (seconds) of the hidden WhatsApp renderer. 0 disables
-# it (wake is then marginally faster).
-trim_working_set_secs = 90
-
-# V8 old-space heap cap in MiB (0 = Chromium default, otherwise >= 256).
-max_js_heap_mb = 512"#,
+        CURRENT_MEMORY_BLOCK,
     ),
+    (TRIMMING_MEMORY_BLOCK, CURRENT_MEMORY_BLOCK),
     (
         r#"block_urls = [
   "https://crashlogs.whatsapp.net/",
@@ -382,7 +393,11 @@ mod tests {
     fn legacy_default_config() -> String {
         let mut legacy = DEFAULT_CONFIG.to_string();
         for (old, new) in LEGACY_DEFAULT_BLOCKS {
-            assert!(legacy.contains(new), "current block missing from default");
+            assert!(
+                DEFAULT_CONFIG.contains(new),
+                "current block missing from default"
+            );
+            // Blocks with several ancestors rebuild the oldest (listed first).
             legacy = legacy.replacen(new, old, 1);
         }
         legacy
@@ -400,6 +415,15 @@ mod tests {
         let crlf = legacy.replace('\n', "\r\n");
         let upgraded_crlf = migrate_legacy_defaults(&crlf).expect("CRLF config migrates");
         assert_eq!(upgraded_crlf, DEFAULT_CONFIG.replace('\n', "\r\n"));
+    }
+
+    #[test]
+    fn migrates_untouched_trimming_default() {
+        let old = DEFAULT_CONFIG.replace(CURRENT_MEMORY_BLOCK, TRIMMING_MEMORY_BLOCK);
+        assert_eq!(
+            migrate_legacy_defaults(&old).as_deref(),
+            Some(DEFAULT_CONFIG)
+        );
     }
 
     #[test]
@@ -433,7 +457,7 @@ mod tests {
         let parsed: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
         let default = Config::default();
         assert_eq!(default.max_js_heap_mb, 512);
-        assert_eq!(default.trim_working_set_secs, 90);
+        assert_eq!(default.trim_working_set_secs, 0);
         assert_eq!(default.privacy_style, "veil");
         // The bundled file and the in-code defaults must never drift apart.
         assert_eq!(parsed.max_js_heap_mb, default.max_js_heap_mb);

@@ -75,7 +75,7 @@ hotkey = "ctrl+shift+w"
 blur_previews_when_unfocused = true
 privacy_style = "veil"          # or "blur" (costs a little GPU)
 strip_backdrop_blur = true
-trim_working_set_secs = 90      # hidden-renderer trim; 0 disables
+trim_working_set_secs = 0       # >0 trims the hidden renderer (saves RAM, lags on return)
 max_js_heap_mb = 512           # 0 = Chromium default, otherwise >= 256
 hide_ui = ["Status", "Channels", "Communities", "Meta AI"]
 block_urls = ["https://crashlogs.whatsapp.net/", "https://pixel.facebook.com/"]
